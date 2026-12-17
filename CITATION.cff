@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+title: eo-baseline-bench
+message: If you use this software, please cite it.
+type: software
+authors:
+  - given-names: Parsa
+    website: https://parsariahi.com
+repository-code: https://github.com/Priahi/eo-baseline-bench
+url: https://parsariahi.com
+license: Apache-2.0
+version: 0.1.0
+date-released: 2026-12-17
