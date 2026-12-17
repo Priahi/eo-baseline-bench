@@ -5,7 +5,14 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from eo_baseline_bench.stats import benjamini_hochberg, paired_wilcoxon, wilcoxon_differences
+from eo_baseline_bench.stats import (
+    benjamini_hochberg,
+    bootstrap_mean_ci,
+    paired_permutation,
+    paired_wilcoxon,
+    signflip_differences,
+    wilcoxon_differences,
+)
 
 
 def test_equal_positive_differences_have_exact_one_sided_tail():
@@ -73,11 +80,11 @@ def test_benjamini_hochberg_step_up():
 
 def _sorted_in_rank_order(adjusted):
     paired = sorted(
-        ((p, q) for p, q in zip([0.04, 0.01, 0.20, 0.03], adjusted)),
+        ((p, q) for p, q in zip([0.04, 0.01, 0.20, 0.03], adjusted, strict=True)),
         key=lambda item: item[0],
     )
     qs = [item[1] for item in paired]
-    return all(left <= right + 1e-12 for left, right in zip(qs, qs[1:]))
+    return all(left <= right + 1e-12 for left, right in zip(qs, qs[1:], strict=False))
 
 
 def test_benjamini_hochberg_skips_missing_p_values():
@@ -85,6 +92,57 @@ def test_benjamini_hochberg_skips_missing_p_values():
     assert reject == [False, True]
     assert adjusted[0] is None
     assert adjusted[1] == pytest.approx(0.01)
+
+
+def test_signflip_of_five_positive_pairs_is_one_in_thirty_two():
+    result = signflip_differences(np.ones(5))
+    assert result.method == "exact"
+    assert result.n == 5
+    assert result.n_perm == 32
+    assert result.p_greater == pytest.approx(1 / 32)
+    paired = paired_permutation(np.ones(5), np.zeros(5))
+    assert paired.p_greater == pytest.approx(1 / 32)
+
+
+def test_signflip_counts_the_assignments_by_hand():
+    diffs = np.array([1.0, -2.0, 3.0])
+    result = signflip_differences(diffs)
+    size = diffs.size
+    masks = np.arange(1 << size)
+    bits = ((masks[:, None] >> np.arange(size)) & 1).astype(np.float64)
+    signs = 1.0 - 2.0 * bits
+    stats = (signs * diffs).mean(axis=1)
+    expected = float(np.count_nonzero(stats >= diffs.mean() - 1e-12) / stats.size)
+    assert result.p_greater == pytest.approx(expected)
+
+
+def test_all_zero_differences_make_the_permutation_test_degenerate():
+    result = signflip_differences(np.zeros(4))
+    assert result.degenerate is True
+    assert result.p_greater is None
+
+
+def test_bootstrap_interval_collapses_on_a_constant_sample():
+    interval = bootstrap_mean_ci(np.full(6, 0.25), n_boot=40, seed=1)
+    assert interval.mean == pytest.approx(0.25)
+    assert interval.low == pytest.approx(0.25)
+    assert interval.high == pytest.approx(0.25)
+
+
+def test_bootstrap_interval_covers_the_sample_mean():
+    sample = np.array([0.0, 0.2, 0.4, 0.6, 0.8])
+    interval = bootstrap_mean_ci(sample, n_boot=500, seed=3)
+    assert interval.low <= interval.mean <= interval.high
+    assert interval.mean == pytest.approx(float(sample.mean()))
+
+
+def test_monte_carlo_signflip_is_deterministic_and_small_for_a_one_sided_shift():
+    first = signflip_differences(np.ones(20), n_perm=400, seed=9)
+    second = signflip_differences(np.ones(20), n_perm=400, seed=9)
+    assert first.method == "monte-carlo"
+    assert first.p_greater == pytest.approx(second.p_greater)
+    assert first.p_greater is not None
+    assert first.p_greater < 0.02
 
 
 def test_scipy_exact_tail_matches_when_installed():

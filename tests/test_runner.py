@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from eo_baseline_bench.arms import ConstantArm, SpectralIndexArm, UNetHook
+from eo_baseline_bench.arms import CallableArm, ConstantArm, SpectralIndexArm
 from eo_baseline_bench.guard import CollapseError
 from eo_baseline_bench.runner import Observation, route_arms, run, summarize
 from eo_baseline_bench.tasks import synthetic_segmentation
@@ -89,6 +89,9 @@ def test_summarize_pairs_seeds_and_controls_fdr():
     assert good["fdr_p"] == pytest.approx(0.0625)
     assert good["fdr_reject"] is False
     assert good["routed"] is True
+    assert good["permutation_p_greater"] == pytest.approx(1 / 32)
+    assert good["delta_ci_low"] == pytest.approx(0.30)
+    assert good["delta_ci_high"] == pytest.approx(0.30)
     assert by_arm["bad"]["headline_two_thirds"] is False
     assert by_arm["bad"]["wilcoxon_p_greater"] == pytest.approx(1.0)
     assert by_arm["index"]["headline_two_thirds"] is None
@@ -168,6 +171,7 @@ def test_runner_shares_test_tiles_and_keeps_index_ahead_of_constants():
     assert scores["index"] > scores["all-negative"]
     assert scores["index"] > scores["all-positive"]
     assert all(row["collapsed"] is False for row in result.rows)
+    assert "not benchmark evidence" in result.text()
 
 
 def test_runner_is_deterministic_on_metrics():
@@ -188,7 +192,7 @@ def test_runner_is_deterministic_on_metrics():
 
 def test_collapse_can_abort_the_run():
     task = synthetic_segmentation()
-    hook = UNetHook(score_fn=lambda batch: np.zeros(batch.labels.shape), name="dead")
+    hook = CallableArm(score_fn=lambda batch: np.zeros(batch.labels.shape), name="dead")
     with pytest.raises(CollapseError, match="dead"):
         run(task, [hook, SpectralIndexArm()], seeds=(0,), on_collapse="raise")
 
@@ -210,7 +214,7 @@ def test_unet_hook_is_fit_on_train_ids_only():
         seen["ids"] = batch.ids
         seen["seed"] = seed
 
-    hook = UNetHook(
+    hook = CallableArm(
         score_fn=lambda batch: batch.images[..., 3],
         fit_fn=fit_fn,
         name="hook",

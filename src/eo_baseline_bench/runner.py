@@ -19,25 +19,32 @@ from __future__ import annotations
 
 import csv
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from pathlib import Path
 from time import perf_counter
+from typing import Any
 
 import numpy as np
 
+from eo_baseline_bench.arms import Arm
 from eo_baseline_bench.guard import CollapseConfig, CollapseError, CollapseGuard, GuardReport
 from eo_baseline_bench.metrics import METRICS
-from eo_baseline_bench.stats import benjamini_hochberg, paired_wilcoxon
+from eo_baseline_bench.optional import optional_module
+from eo_baseline_bench.stats import (
+    BootstrapCI,
+    PermutationResult,
+    benjamini_hochberg,
+    bootstrap_mean_ci,
+    paired_permutation,
+    paired_wilcoxon,
+)
 from eo_baseline_bench.tasks import Task
 
-try:
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-except ImportError:  # optional extra: eo-baseline-bench[parquet]
-    pa = None
-    pq = None
+pa = optional_module("pyarrow")
+pq = optional_module("pyarrow.parquet")
 
 SCHEMA_VERSION = 1
 
@@ -53,12 +60,15 @@ SUMMARY_FIELDS = (
     "val_mean",
     "selected_baseline",
     "delta_mean",
+    "delta_ci_low",
+    "delta_ci_high",
     "seeds_beating_selected",
     "seeds_beating_best_on_seed",
     "n_seeds",
     "headline_two_thirds",
     "wilcoxon_w",
     "wilcoxon_p_greater",
+    "permutation_p_greater",
     "wilcoxon_p_two_sided",
     "wilcoxon_method",
     "wilcoxon_n",
@@ -105,6 +115,7 @@ class RunResult:
     licence_note: str
     bands: tuple[str, ...]
     description: str
+    task_role: str
     metric: str
     seeds: tuple[int, ...]
     alpha: float
@@ -120,7 +131,7 @@ class RunResult:
 
 def run(
     task: Task,
-    arms: list,
+    arms: Sequence[Arm],
     seeds: tuple[int, ...] | list[int] = (0, 1, 2, 3, 4),
     metric: str = "iou",
     on_collapse: str = "flag",
@@ -128,10 +139,14 @@ def run(
     margin: float = 0.01,
     batch_size: int = 4,
     guard_config: CollapseConfig | None = None,
+    n_boot: int = 2000,
+    n_perm: int = 9999,
 ) -> RunResult:
     """Evaluate ``arms`` on ``task`` over ``seeds`` and summarise the comparisons."""
 
     seed_list = _validate_run(arms, seeds, metric, on_collapse, alpha, margin, batch_size)
+    if n_boot < 1 or n_perm < 1:
+        raise ValueError("n_boot and n_perm must be positive")
     score_fn = METRICS[metric]
     guard = CollapseGuard(guard_config, batch_size=batch_size)
     observations: list[Observation] = []
@@ -197,6 +212,9 @@ def run(
         seeds=tuple(seed_list),
         alpha=alpha,
         margin=margin,
+        task_role=task.manifest.role,
+        n_boot=n_boot,
+        n_perm=n_perm,
     )
 
 
@@ -213,6 +231,9 @@ def summarize(
     seeds: tuple[int, ...],
     alpha: float,
     margin: float,
+    task_role: str = "dataset",
+    n_boot: int = 2000,
+    n_perm: int = 9999,
 ) -> RunResult:
     """Turn per-seed observations into the comparison and routing tables."""
 
@@ -230,16 +251,25 @@ def summarize(
     best_on_seed = _best_baseline_on_seed(baselines, indexed, seeds)
 
     wilcoxon = {}
+    permutation: dict[str, PermutationResult] = {}
+    intervals: dict[str, BootstrapCI] = {}
     p_values: list[float | None] = []
     tested: list[str] = []
     for name in arm_order:
         if grouped[name][0].kind != "model" or selected is None:
             continue
-        arm_scores = [indexed[name][seed].test_metric for seed in seeds]
-        base_scores = [indexed[selected][seed].test_metric for seed in seeds]
+        arm_scores = np.array(
+            [indexed[name][seed].test_metric for seed in seeds],
+            dtype=np.float64,
+        )
+        base_scores = np.array(
+            [indexed[selected][seed].test_metric for seed in seeds],
+            dtype=np.float64,
+        )
         wilcoxon[name] = paired_wilcoxon(arm_scores, base_scores)
-        p_greater = wilcoxon[name].p_greater
-        p_values.append(p_greater)
+        permutation[name] = paired_permutation(arm_scores, base_scores, n_perm=n_perm, seed=0)
+        intervals[name] = bootstrap_mean_ci(arm_scores - base_scores, n_boot=n_boot, seed=0)
+        p_values.append(wilcoxon[name].p_greater)
         tested.append(name)
     reject, adjusted = benjamini_hochberg(p_values, alpha)
     fdr = {name: (flag, q_value) for name, flag, q_value in zip(tested, reject, adjusted, strict=True)}
@@ -280,6 +310,8 @@ def summarize(
         else:
             headline = bool(beating_best * 3 >= len(seeds) * 2)
         test = wilcoxon.get(name)
+        perm = permutation.get(name)
+        interval = intervals.get(name)
         fdr_flag, fdr_p = fdr.get(name, (None, None))
         reason = next((item.collapse_reason for item in items if item.collapsed), items[0].collapse_reason)
         rows.append(
@@ -295,12 +327,15 @@ def summarize(
                 "val_mean": val_mean[name],
                 "selected_baseline": selected,
                 "delta_mean": delta_mean,
+                "delta_ci_low": None if interval is None else interval.low,
+                "delta_ci_high": None if interval is None else interval.high,
                 "seeds_beating_selected": beating_selected,
                 "seeds_beating_best_on_seed": beating_best,
                 "n_seeds": len(seeds),
                 "headline_two_thirds": headline,
                 "wilcoxon_w": None if test is None else test.statistic,
                 "wilcoxon_p_greater": None if test is None else test.p_greater,
+                "permutation_p_greater": None if perm is None else perm.p_greater,
                 "wilcoxon_p_two_sided": None if test is None else test.p_two_sided,
                 "wilcoxon_method": None if test is None else test.method,
                 "wilcoxon_n": None if test is None else test.n,
@@ -323,6 +358,7 @@ def summarize(
         licence_note=licence_note,
         bands=bands,
         description=description,
+        task_role=task_role,
         metric=metric,
         seeds=seeds,
         alpha=alpha,
@@ -367,8 +403,8 @@ def route_arms(
     }
 
 
-def write_results(result: RunResult, out_dir: str | Path) -> dict:
-    """Write JSON, CSV, and Parquet (when pyarrow is installed) under ``out_dir``."""
+def write_results(result: RunResult, out_dir: str | Path) -> dict[str, Any]:
+    """Write JSON, CSV, Markdown, and Parquet (when pyarrow is installed)."""
 
     destination = Path(out_dir)
     destination.mkdir(parents=True, exist_ok=True)
@@ -387,6 +423,7 @@ def write_results(result: RunResult, out_dir: str | Path) -> dict:
         "licence_note": result.licence_note,
         "bands": list(result.bands),
         "description": result.description,
+        "role": result.task_role,
         "metric": result.metric,
         "seeds": list(result.seeds),
         "alpha": result.alpha,
@@ -409,7 +446,9 @@ def write_results(result: RunResult, out_dir: str | Path) -> dict:
         pq.write_table(table, destination / "per_seed.parquet")
         parquet_name = "per_seed.parquet"
     manifest["parquet"] = parquet_name
+    manifest["role"] = result.task_role
     (destination / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (destination / "report.md").write_text(format_markdown(result) + "\n", encoding="utf-8")
     return manifest
 
 
@@ -422,8 +461,10 @@ def format_summary(result: RunResult) -> str:
         "test_mean",
         "std",
         "delta",
+        "ci",
         "headline",
-        "p_greater",
+        "wilcoxon_p",
+        "perm_p",
         "fdr_p",
         "collapsed",
         "ms/tile",
@@ -438,8 +479,10 @@ def format_summary(result: RunResult) -> str:
                 _fmt(row["mean"]),
                 _fmt(row["std"]),
                 _fmt(row["delta_mean"]),
+                _fmt_ci(row.get("delta_ci_low"), row.get("delta_ci_high")),
                 _fmt_headline(row["headline_two_thirds"]),
                 _fmt_p(row["wilcoxon_p_greater"]),
+                _fmt_p(row.get("permutation_p_greater")),
                 _fmt_p(row["fdr_p"]),
                 "yes" if row["collapsed"] else "no",
                 _fmt(row["predict_ms_per_tile"]),
@@ -460,28 +503,84 @@ def format_summary(result: RunResult) -> str:
         lines.append("  ".join(value.ljust(widths[index]) for index, value in enumerate(values)))
     routed = result.routing.get("routed_arm")
     lines.append(f"routed: {routed}  ({result.routing.get('reason')})")
-    notes = _implementation_notes(result.rows)
-    lines.extend(notes)
+    lines.extend(_result_notes(result))
     return "\n".join(lines)
 
 
-def _implementation_notes(rows: list[dict]) -> list[str]:
-    notes = []
-    implementations = {row["implementation"] for row in rows}
-    if "reference-spatial-hook" in implementations:
-        notes.append(
-            "note: the unet arm is the reference spatial hook "
-            "(frozen 3x3 filters, a Laplacian, and a linear head), not a trained U-Net."
+def format_markdown(result: RunResult) -> str:
+    """Markdown report with the paired tests and the bootstrap interval."""
+
+    lines = [
+        "# eo-baseline-bench report",
+        "",
+        f"Task: `{result.task}`",
+        f"Role: `{result.task_role}`",
+        f"Metric: `{result.metric}`",
+        f"Seeds: `{list(result.seeds)}`",
+        f"Selected baseline: `{result.selected_baseline}`",
+        f"Routed arm: `{result.routing.get('routed_arm')}`",
+        "",
+    ]
+    if result.task_role == "fixture":
+        lines.append(
+            "This run used a synthetic smoke fixture. It is not benchmark evidence."
         )
-    if "frozen-encoder-linear-head" in implementations:
-        notes.append(
-            "note: the foundation arm is a frozen random projection plus a linear head, "
-            "not a pretrained foundation model."
+        lines.append("")
+    lines.extend(
+        [
+            "| arm | kind | test mean | delta | 95% CI | Wilcoxon p | permutation p | FDR p | routed |",
+            "| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | --- |",
+        ]
+    )
+    for row in result.rows:
+        routed = "yes" if row["routed"] else ""
+        lines.append(
+            "| "
+            + " | ".join(
+                (
+                    str(row["arm"]),
+                    str(row["kind"]),
+                    _fmt(row["mean"]),
+                    _fmt(row["delta_mean"]),
+                    _fmt_ci(row.get("delta_ci_low"), row.get("delta_ci_high")),
+                    _fmt_p(row["wilcoxon_p_greater"]),
+                    _fmt_p(row.get("permutation_p_greater")),
+                    _fmt_p(row["fdr_p"]),
+                    routed,
+                )
+            )
+            + " |"
         )
-    return notes
+    lines.extend(
+        [
+            "",
+            "The selected baseline is the non-collapsed baseline with the best mean validation score.",
+            "Test scores do not choose it. The Wilcoxon p-value is one-sided, for a positive shift,",
+            "and Benjamini-Hochberg is applied to that family only. The permutation p-value is a",
+            "paired sign-flip test and is not a second FDR family. The interval is a percentile",
+            "bootstrap of the mean paired difference (model minus the selected baseline).",
+            "",
+            f"Licence: {result.licence}. {result.licence_note}",
+        ]
+    )
+    return "\n".join(lines)
 
 
-def _validate_run(arms, seeds, metric, on_collapse, alpha, margin, batch_size) -> list[int]:
+def _result_notes(result: RunResult) -> list[str]:
+    if result.task_role != "fixture":
+        return []
+    return ["note: this task is a synthetic smoke fixture. It is not benchmark evidence."]
+
+
+def _validate_run(
+    arms: Sequence[Arm],
+    seeds: Sequence[int],
+    metric: str,
+    on_collapse: str,
+    alpha: float,
+    margin: float,
+    batch_size: int,
+) -> list[int]:
     if metric not in METRICS:
         known = ", ".join(sorted(METRICS))
         raise ValueError(f"unknown metric {metric!r}; known metrics: {known}")
@@ -539,7 +638,11 @@ def _select_baseline(
     return min(baselines, key=lambda name: (-val_mean[name], grouped[name][0].cost, name))
 
 
-def _best_baseline_on_seed(baselines, indexed, seeds) -> dict[int, float] | None:
+def _best_baseline_on_seed(
+    baselines: list[str],
+    indexed: dict[str, dict[int, Observation]],
+    seeds: tuple[int, ...],
+) -> dict[int, float] | None:
     if not baselines:
         return None
     best: dict[int, float] = {}
@@ -548,7 +651,7 @@ def _best_baseline_on_seed(baselines, indexed, seeds) -> dict[int, float] | None
     return best
 
 
-def _observation_record(task_name: str, metric: str, item: Observation) -> dict:
+def _observation_record(task_name: str, metric: str, item: Observation) -> dict[str, Any]:
     return {
         "task": task_name,
         "metric": metric,
@@ -570,7 +673,7 @@ def _observation_record(task_name: str, metric: str, item: Observation) -> dict:
     }
 
 
-def _payload(result: RunResult) -> dict:
+def _payload(result: RunResult) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "package_version": _installed_version(),
@@ -580,6 +683,7 @@ def _payload(result: RunResult) -> dict:
         "licence_note": result.licence_note,
         "bands": list(result.bands),
         "description": result.description,
+        "role": result.task_role,
         "metric": result.metric,
         "seeds": list(result.seeds),
         "alpha": result.alpha,
@@ -590,7 +694,7 @@ def _payload(result: RunResult) -> dict:
     }
 
 
-def _write_csv(path: Path, rows: list[dict]) -> None:
+def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
     with path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(SUMMARY_FIELDS))
         writer.writeheader()
@@ -598,7 +702,7 @@ def _write_csv(path: Path, rows: list[dict]) -> None:
             writer.writerow({key: _csv_cell(row.get(key)) for key in SUMMARY_FIELDS})
 
 
-def _csv_cell(value):
+def _csv_cell(value: Any) -> Any:
     if value is None:
         return ""
     if isinstance(value, bool):
@@ -608,7 +712,7 @@ def _csv_cell(value):
     return value
 
 
-def _jsonable(value):
+def _jsonable(value: Any) -> Any:
     if value is None or isinstance(value, (str, int, bool)):
         return value
     if isinstance(value, float):
@@ -646,19 +750,25 @@ def _mean_std(values: list[float]) -> tuple[float, float]:
     return mean, float(array.std(ddof=1))
 
 
-def _fmt(value) -> str:
+def _fmt(value: Any) -> str:
     if value is None:
         return ""
     return f"{float(value):.4f}"
 
 
-def _fmt_p(value) -> str:
+def _fmt_p(value: Any) -> str:
     if value is None:
         return ""
     return f"{float(value):.4g}"
 
 
-def _fmt_headline(value) -> str:
+def _fmt_ci(low: Any, high: Any) -> str:
+    if low is None or high is None:
+        return ""
+    return f"[{float(low):.4f}, {float(high):.4f}]"
+
+
+def _fmt_headline(value: Any) -> str:
     if value is None:
         return ""
     return "yes" if value else "no"

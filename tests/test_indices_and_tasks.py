@@ -16,6 +16,45 @@ from eo_baseline_bench.tasks import (
 from eo_baseline_bench.types import Batch
 
 
+def test_local_mean_of_a_constant_matches_the_constant_and_enters_the_pixel_table():
+    from eo_baseline_bench.indices import design_matrix, local_mean
+
+    image = np.full((1, 5, 5, 1), 0.4)
+    assert np.allclose(local_mean(image), 0.4)
+    features = design_matrix(image, ("red",), None)
+    assert features.shape == (25, 2)
+    assert np.allclose(features, 0.4)
+
+
+def test_group_split_keeps_each_site_in_one_split():
+    from eo_baseline_bench.tasks import Task
+    from eo_baseline_bench.types import TaskManifest
+
+    images = np.zeros((6, 2, 2, 1))
+    labels = np.zeros((6, 2, 2), dtype=np.uint8)
+    labels[:3] = 1
+    groups = ("a", "a", "b", "b", "c", "c")
+    manifest = TaskManifest(
+        name="sites",
+        kind="segmentation",
+        licence="test",
+        licence_note="unit",
+        bands=("gray",),
+        description="grouped",
+        role="dataset",
+    )
+    task = Task(manifest, images, labels, groups=groups)
+    split = task.split(0)
+    id_to_group = dict(zip(task.batch().ids, groups, strict=True))
+    seen: dict[str, str] = {}
+    for part, batch in (("train", split.train), ("val", split.val), ("test", split.test)):
+        assert batch.n > 0
+        for tile_id in batch.ids:
+            group = id_to_group[tile_id]
+            assert seen.setdefault(group, part) == part
+    assert set(seen) == {"a", "b", "c"}
+
+
 def test_ndvi_formula_and_zero_denominator():
     value = normalized_difference(np.array([0.8]), np.array([0.2]))
     assert value == pytest.approx(0.6)
@@ -59,7 +98,9 @@ def test_synthetic_manifests_are_generated_data():
     for builder in (synthetic_segmentation, synthetic_spatial, synthetic_change):
         task = builder()
         assert task.manifest.licence == "synthetic"
+        assert task.manifest.role == "fixture"
         assert "third-party" in task.manifest.licence_note
+        assert "not benchmark evidence" in task.manifest.licence_note
         assert task.batch().labels.min() == 0
         assert task.batch().labels.max() == 1
     change = synthetic_change()

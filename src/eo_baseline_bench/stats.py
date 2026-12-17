@@ -1,4 +1,4 @@
-"""Paired Wilcoxon signed-rank tests and Benjamini-Hochberg FDR.
+"""Paired tests, percentile bootstrap intervals, and Benjamini-Hochberg FDR.
 
 The signed-rank statistic is W+, the sum of midranks of the positive
 differences after zero differences are dropped (Wilcoxon, 1945). For
@@ -6,8 +6,17 @@ differences after zero differences are dropped (Wilcoxon, 1945). For
 Larger ``n`` uses a normal approximation with the tie correction and a
 continuity correction of 1/2.
 
+The paired permutation test is the sign-flip randomization of the same
+differences. ``n <= 16`` enumerates every assignment. Larger ``n`` uses a
+Monte Carlo sample that includes the observed assignment in the tail, so
+the p-value cannot be zero.
+
+``bootstrap_mean_ci`` is the percentile interval of the sample mean
+(Efron, 1979).
+
 Adjusted p-values follow Benjamini and Hochberg (1995): after sorting the
 finite p-values, ``q_(k) = min_{j >= k} (m / j) p_(j)``, clipped to 1.
+The runner applies that adjustment to the Wilcoxon family only.
 """
 
 from __future__ import annotations
@@ -73,6 +82,111 @@ def wilcoxon_differences(differences: np.ndarray) -> WilcoxonResult:
         greater, two_sided = _normal_tails(ranks, statistic)
         method = "normal"
     return WilcoxonResult(statistic, greater, two_sided, int(kept.size), method, False)
+
+
+@dataclass(frozen=True)
+class PermutationResult:
+    """Sign-flip test of paired differences.
+
+    ``statistic`` is the mean of the non-zero differences. ``p_greater`` is
+    the share of sign assignments whose mean is at least that large. Both
+    the statistic and the p-value are degenerate when every difference is 0.
+    """
+
+    statistic: float
+    p_greater: float | None
+    n: int
+    n_perm: int
+    method: str
+    degenerate: bool
+
+
+@dataclass(frozen=True)
+class BootstrapCI:
+    """Percentile interval for a sample mean."""
+
+    mean: float
+    low: float
+    high: float
+    n_boot: int
+    alpha: float
+
+
+def paired_permutation(
+    arm: np.ndarray,
+    baseline: np.ndarray,
+    *,
+    n_perm: int = 9999,
+    seed: int = 0,
+) -> PermutationResult:
+    """Sign-flip test of ``arm - baseline`` on matched seeds (or other pairs)."""
+
+    left = np.asarray(arm, dtype=np.float64).ravel()
+    right = np.asarray(baseline, dtype=np.float64).ravel()
+    if left.shape != right.shape:
+        raise ValueError("paired samples must have the same length")
+    if left.size == 0:
+        raise ValueError("paired sample is empty")
+    if not np.isfinite(left).all() or not np.isfinite(right).all():
+        raise ValueError("paired samples must be finite")
+    if n_perm < 1:
+        raise ValueError("n_perm must be positive")
+    return signflip_differences(left - right, n_perm=n_perm, seed=seed)
+
+
+def signflip_differences(
+    differences: np.ndarray,
+    *,
+    n_perm: int = 9999,
+    seed: int = 0,
+) -> PermutationResult:
+    """Sign-flip test from already paired differences."""
+
+    diffs = np.asarray(differences, dtype=np.float64).ravel()
+    if diffs.size == 0:
+        raise ValueError("differences are empty")
+    if not np.isfinite(diffs).all():
+        raise ValueError("differences must be finite")
+    if n_perm < 1:
+        raise ValueError("n_perm must be positive")
+    kept = diffs[diffs != 0.0]
+    if kept.size == 0:
+        return PermutationResult(0.0, None, 0, 0, "none", True)
+    observed = float(kept.mean())
+    if kept.size <= _EXACT_MAX_N:
+        p_greater = _exact_signflip(kept, observed)
+        return PermutationResult(observed, p_greater, int(kept.size), 1 << int(kept.size), "exact", False)
+    p_greater = _monte_carlo_signflip(kept, observed, n_perm=n_perm, seed=seed)
+    return PermutationResult(observed, p_greater, int(kept.size), n_perm, "monte-carlo", False)
+
+
+def bootstrap_mean_ci(
+    values: np.ndarray,
+    *,
+    n_boot: int = 2000,
+    alpha: float = 0.05,
+    seed: int = 0,
+) -> BootstrapCI:
+    """Percentile bootstrap confidence interval for the mean of ``values``."""
+
+    sample = np.asarray(values, dtype=np.float64).ravel()
+    if sample.size == 0:
+        raise ValueError("bootstrap sample is empty")
+    if not np.isfinite(sample).all():
+        raise ValueError("bootstrap sample must be finite")
+    if not 0.0 < alpha < 1.0:
+        raise ValueError("alpha must be in (0, 1)")
+    if n_boot < 1:
+        raise ValueError("n_boot must be positive")
+    mean = float(sample.mean())
+    if sample.size == 1:
+        return BootstrapCI(mean, mean, mean, n_boot, alpha)
+    rng = np.random.default_rng(seed)
+    draws = rng.integers(0, sample.size, size=(n_boot, sample.size))
+    means = sample[draws].mean(axis=1)
+    low = float(np.quantile(means, alpha / 2.0))
+    high = float(np.quantile(means, 1.0 - alpha / 2.0))
+    return BootstrapCI(mean, low, high, n_boot, alpha)
 
 
 def benjamini_hochberg(
@@ -168,3 +282,20 @@ def _normal_sf(z: float) -> float:
     """Upper tail of the standard normal."""
 
     return 0.5 * math.erfc(z / math.sqrt(2.0))
+
+
+def _exact_signflip(diffs: np.ndarray, observed: float) -> float:
+    size = int(diffs.shape[0])
+    masks = np.arange(1 << size, dtype=np.uint32)
+    bits = ((masks[:, None] >> np.arange(size, dtype=np.uint32)) & 1).astype(np.float64)
+    signs = 1.0 - 2.0 * bits
+    stats = (signs * diffs[None, :]).mean(axis=1)
+    return float(np.count_nonzero(stats >= observed - 1e-12) / stats.size)
+
+
+def _monte_carlo_signflip(diffs: np.ndarray, observed: float, *, n_perm: int, seed: int) -> float:
+    rng = np.random.default_rng(seed)
+    signs = rng.choice(np.array([-1.0, 1.0]), size=(n_perm, diffs.shape[0]))
+    stats = (signs * diffs).mean(axis=1)
+    count = float(np.count_nonzero(stats >= observed - 1e-12))
+    return (count + 1.0) / (float(n_perm) + 1.0)

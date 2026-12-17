@@ -9,14 +9,17 @@ import numpy as np
 
 Kind = Literal["baseline", "model"]
 TaskKind = Literal["segmentation", "change"]
+TaskRole = Literal["fixture", "dataset"]
 
 
 @dataclass(frozen=True)
 class TaskManifest:
     """Licence and band contract for one task.
 
-    Synthetic tasks record that they are generated here. A later adapter for
-    a public dataset should fill ``licence`` from that dataset's own terms.
+    ``role`` is ``fixture`` for the in-package smoke generators and
+    ``dataset`` for arrays the caller loaded. A fixture result is not
+    benchmark evidence. A dataset adapter should fill ``licence`` from
+    that dataset's own terms.
     """
 
     name: str
@@ -25,6 +28,7 @@ class TaskManifest:
     licence_note: str
     bands: tuple[str, ...]
     description: str
+    role: TaskRole = "dataset"
 
 
 @dataclass

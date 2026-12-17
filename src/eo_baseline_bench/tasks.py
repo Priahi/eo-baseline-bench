@@ -1,25 +1,31 @@
-"""Tasks and deterministic synthetic fixtures.
+"""Tasks, spatial-group splits, and deterministic smoke fixtures.
 
-The fixtures are generated in this package. They are not a slice of a
-satellite archive. Labels on ``synthetic-seg`` are an NDVI threshold, labels
-on ``synthetic-spatial`` are the sign of a Laplacian, and labels on
-``synthetic-change`` are a threshold on the absolute NDVI change. Those
-rules are the ground truth of the fixture, so a baseline that implements the
-same rule can be checked exactly.
+The three ``synthetic-*`` builders are generated in this package for CI and
+smoke tests. They are not satellite scenes and their scores are not benchmark
+evidence. Labels on ``synthetic-seg`` are an NDVI threshold, labels on
+``synthetic-spatial`` are the sign of a Laplacian, and labels on
+``synthetic-change`` are a threshold on the absolute NDVI change. Those rules
+are the ground truth of the fixture, so a baseline that implements the same
+rule can be checked exactly.
+
+When a task carries spatial groups, ``split`` assigns whole groups to train,
+validation, or test.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Sequence
 
 import numpy as np
 
-from eo_baseline_bench.indices import index_image
+from eo_baseline_bench.indices import index_image, local_mean
 from eo_baseline_bench.types import Batch, Split, TaskManifest
 
-TaskBuilder = Callable[[], "Task"]
-
 _BANDS = ("blue", "green", "red", "nir")
+_FIXTURE_NOTE = (
+    "Generated in this package for CI and smoke tests. "
+    "Not a third-party dataset and not benchmark evidence."
+)
 
 
 class Task:
@@ -31,16 +37,36 @@ class Task:
         images: np.ndarray,
         labels: np.ndarray,
         images_t0: np.ndarray | None = None,
+        *,
+        groups: Sequence[str] | None = None,
+        ids: Sequence[str] | None = None,
     ) -> None:
         self.manifest = manifest
         self.name = manifest.name
-        ids = tuple(f"{manifest.name}-{i:04d}" for i in range(len(images)))
+        count = len(images)
+        if ids is None:
+            tile_ids = tuple(f"{manifest.name}-{i:04d}" for i in range(count))
+        else:
+            tile_ids = tuple(str(item) for item in ids)
+            if len(tile_ids) != count:
+                raise ValueError("ids length must match the tile count")
+            if len(set(tile_ids)) != len(tile_ids):
+                raise ValueError("ids must be unique")
+        if groups is None:
+            self._groups: tuple[str, ...] | None = None
+        else:
+            group_ids = tuple(str(item) for item in groups)
+            if len(group_ids) != count:
+                raise ValueError("groups length must match the tile count")
+            if any(not item for item in group_ids):
+                raise ValueError("group ids must be non-empty")
+            self._groups = group_ids
         earlier = None if images_t0 is None else np.asarray(images_t0, dtype=np.float64)
         self._batch = Batch(
             images=np.asarray(images, dtype=np.float64),
             labels=np.asarray(labels),
             band_names=manifest.bands,
-            ids=ids,
+            ids=tile_ids,
             images_t0=earlier,
         )
 
@@ -53,34 +79,27 @@ class Task:
         return self._batch.subset(np.arange(self._batch.n))
 
     def split(self, seed: int, train_frac: float = 0.6, val_frac: float = 0.2) -> Split:
-        """Permute tiles with ``seed`` and cut train / validation / test.
+        """Cut train / validation / test with ``seed``.
 
-        Fractions are rounded, then shrunk so each side keeps at least one
-        tile. The permutation depends on ``seed`` and the tile count, not on
-        which arm is about to be fit.
+        Without groups, tiles are permuted and cut by ``train_frac`` and
+        ``val_frac``. With groups, whole groups are assigned together so a
+        site cannot land in two splits. Fractions are rounded, then shrunk
+        so each side keeps at least one tile or one group. The permutation
+        depends on ``seed`` and the tile or group count, not on which arm is
+        about to be fit.
         """
 
-        if not 0.0 < train_frac < 1.0 or not 0.0 < val_frac < 1.0:
-            raise ValueError("train_frac and val_frac must be in (0, 1)")
-        if train_frac + val_frac >= 1.0:
-            raise ValueError("train_frac + val_frac must leave a test remainder")
-        count = self._batch.n
-        if count < 3:
-            raise ValueError("a task needs at least 3 tiles to split")
-        rng = np.random.default_rng(seed)
-        order = rng.permutation(count)
-        n_train = max(1, int(round(count * train_frac)))
-        n_val = max(1, int(round(count * val_frac)))
-        while n_train + n_val >= count:
-            if n_train >= n_val and n_train > 1:
-                n_train -= 1
-            elif n_val > 1:
-                n_val -= 1
-            else:
-                raise ValueError("cannot form a non-empty train, validation, and test split")
-        train_index = order[:n_train]
-        val_index = order[n_train : n_train + n_val]
-        test_index = order[n_train + n_val :]
+        _check_fractions(train_frac, val_frac)
+        if self._groups is None:
+            if self._batch.n < 3:
+                raise ValueError("a task needs at least 3 tiles to split")
+            train_index, val_index, test_index = _tile_split(
+                self._batch.n, seed, train_frac, val_frac
+            )
+        else:
+            train_index, val_index, test_index = _group_split(
+                self._groups, seed, train_frac, val_frac
+            )
         full = self.batch()
         return Split(
             train=full.subset(train_index),
@@ -129,9 +148,10 @@ def synthetic_segmentation(
         name="synthetic-seg",
         kind="segmentation",
         licence="synthetic",
-        licence_note="Generated by eo-baseline-bench. Not a redistribution of a third-party dataset.",
+        licence_note=_FIXTURE_NOTE,
         bands=_BANDS,
-        description="Vegetation-like blobs whose label is an NDVI threshold.",
+        description="Smoke fixture. Vegetation-like blobs whose label is an NDVI threshold.",
+        role="fixture",
     )
     return Task(manifest, images, labels)
 
@@ -149,7 +169,7 @@ def synthetic_spatial(
     labels = np.zeros((n_tiles, height, width), dtype=np.uint8)
     for tile in range(n_tiles):
         field = rng.normal(0.0, 1.0, size=(height, width))
-        smooth = _box_mean(_box_mean(field))
+        smooth = local_mean(local_mean(field))
         lap = smooth - _neighbor_mean(smooth)
         cutoff = float(np.quantile(lap, 0.62))
         labels[tile] = (lap > cutoff).astype(np.uint8)
@@ -166,9 +186,13 @@ def synthetic_spatial(
         name="synthetic-spatial",
         kind="segmentation",
         licence="synthetic",
-        licence_note="Generated by eo-baseline-bench. Not a redistribution of a third-party dataset.",
+        licence_note=_FIXTURE_NOTE,
         bands=_BANDS,
-        description="Labels depend on local contrast. A per-pixel index does not see the rule.",
+        description=(
+            "Smoke fixture. Labels depend on local contrast. "
+            "A per-pixel index does not see the rule."
+        ),
+        role="fixture",
     )
     return Task(manifest, images, labels)
 
@@ -214,17 +238,22 @@ def synthetic_change(
         name="synthetic-change",
         kind="change",
         licence="synthetic",
-        licence_note="Generated by eo-baseline-bench. Not a redistribution of a third-party dataset.",
+        licence_note=_FIXTURE_NOTE,
         bands=_BANDS,
-        description="Two dates. The label is a threshold on the absolute NDVI change.",
+        description="Smoke fixture. Two dates. The label is a threshold on the absolute NDVI change.",
+        role="fixture",
     )
     return Task(manifest, images_t1, labels, images_t0=images_t0)
 
 
 def task_by_name(name: str) -> Task:
-    """Build a packaged synthetic task by its CLI name."""
+    """Build a packaged smoke fixture by its CLI name.
 
-    builders: dict[str, TaskBuilder] = {
+    These tasks are for CI and local smoke tests. Load a real dataset with
+    ``load_npz`` or ``load_chips``.
+    """
+
+    builders = {
         "synthetic-seg": synthetic_segmentation,
         "synthetic-spatial": synthetic_spatial,
         "synthetic-change": synthetic_change,
@@ -233,17 +262,70 @@ def task_by_name(name: str) -> Task:
         return builders[name]()
     except KeyError as exc:
         known = ", ".join(sorted(builders))
-        raise ValueError(f"unknown task {name!r}; known tasks: {known}") from exc
+        raise ValueError(
+            f"unknown task {name!r}; smoke fixtures: {known}. "
+            "Pass a path to an .npz file or a chip directory for a real dataset."
+        ) from exc
 
 
-def _box_mean(field: np.ndarray) -> np.ndarray:
-    padded = np.pad(field, 1, mode="reflect")
-    total = np.zeros_like(field, dtype=np.float64)
-    height, width = field.shape
-    for row in range(3):
-        for col in range(3):
-            total += padded[row : row + height, col : col + width]
-    return total / 9.0
+def _check_fractions(train_frac: float, val_frac: float) -> None:
+    if not 0.0 < train_frac < 1.0 or not 0.0 < val_frac < 1.0:
+        raise ValueError("train_frac and val_frac must be in (0, 1)")
+    if train_frac + val_frac >= 1.0:
+        raise ValueError("train_frac + val_frac must leave a test remainder")
+
+
+def _tile_split(
+    count: int,
+    seed: int,
+    train_frac: float,
+    val_frac: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(count)
+    n_train = max(1, int(round(count * train_frac)))
+    n_val = max(1, int(round(count * val_frac)))
+    while n_train + n_val >= count:
+        if n_train >= n_val and n_train > 1:
+            n_train -= 1
+        elif n_val > 1:
+            n_val -= 1
+        else:
+            raise ValueError("cannot form a non-empty train, validation, and test split")
+    return order[:n_train], order[n_train : n_train + n_val], order[n_train + n_val :]
+
+
+def _group_split(
+    groups: tuple[str, ...],
+    seed: int,
+    train_frac: float,
+    val_frac: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    members: dict[str, list[int]] = {}
+    for index, group in enumerate(groups):
+        members.setdefault(group, []).append(index)
+    names = list(members)
+    if len(names) < 3:
+        raise ValueError(
+            "a spatial split needs at least 3 groups so train, validation, and test are all non-empty"
+        )
+    rng = np.random.default_rng(seed)
+    order = [names[int(index)] for index in rng.permutation(len(names))]
+    n_train = max(1, int(round(len(order) * train_frac)))
+    n_val = max(1, int(round(len(order) * val_frac)))
+    while n_train + n_val >= len(order):
+        if n_train >= n_val and n_train > 1:
+            n_train -= 1
+        elif n_val > 1:
+            n_val -= 1
+        else:
+            raise ValueError("cannot form a non-empty train, validation, and test group split")
+
+    def take(start: int, stop: int) -> np.ndarray:
+        picked = [tile for name in order[start:stop] for tile in members[name]]
+        return np.asarray(picked, dtype=int)
+
+    return take(0, n_train), take(n_train, n_train + n_val), take(n_train + n_val, len(order))
 
 
 def _neighbor_mean(field: np.ndarray) -> np.ndarray:
