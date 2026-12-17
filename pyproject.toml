@@ -1,15 +1,16 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "eo-baseline-bench"
 version = "0.1.0"
-description = "Baseline-first Earth observation evaluation harness with multi-seed statistical testing"
+description = "Baseline-first Earth observation evaluation with multi-seed paired tests"
 readme = "README.md"
-requires-python = ">=3.10"
-license = { file = "LICENSE" }
-authors = [{ name = "Parsa" }]
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Parsa Riahi" }]
 keywords = [
     "earth-observation",
     "evaluation",
@@ -20,23 +21,34 @@ keywords = [
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: GIS",
     "Topic :: Scientific/Engineering :: Information Analysis",
 ]
-dependencies = ["numpy>=1.24"]
+dependencies = ["numpy>=1.26"]
 
 [project.optional-dependencies]
 parquet = ["pyarrow>=14"]
-dev = ["pytest>=7", "scipy>=1.11"]
+torch = ["torch>=2.2"]
+timm = ["timm>=1.0", "torch>=2.2"]
+geo = ["tifffile>=2024.8.28"]
+dev = [
+    "pytest>=8",
+    "scipy>=1.11",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "build>=1.2",
+    "twine>=5",
+]
 
 [project.urls]
-Homepage = "https://parsariahi.com"
+Homepage = "https://github.com/Priahi/eo-baseline-bench"
 Repository = "https://github.com/Priahi/eo-baseline-bench"
+Issues = "https://github.com/Priahi/eo-baseline-bench/issues"
+Changelog = "https://github.com/Priahi/eo-baseline-bench/blob/main/CHANGELOG.md"
 
 [project.scripts]
 ebb = "eo_baseline_bench.cli:main"
@@ -44,6 +56,44 @@ ebb = "eo_baseline_bench.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+eo_baseline_bench = ["py.typed"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["eo_baseline_bench"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src"]
+disallow_untyped_defs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+no_implicit_optional = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = [
+    "torch",
+    "torch.*",
+    "timm",
+    "timm.*",
+    "pyarrow",
+    "pyarrow.*",
+    "rasterio",
+    "rasterio.*",
+    "tifffile",
+    "tifffile.*",
+]
+ignore_missing_imports = true

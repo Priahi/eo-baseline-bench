@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 from eo_baseline_bench.arms import SpectralIndexArm
@@ -33,6 +32,10 @@ def test_results_round_trip_and_board_escapes_markup(tmp_path: Path):
     assert "&lt;script&gt;" in html
     assert "parsariahi.com" in html
     assert "synthetic" in html
+    assert "not benchmark evidence" in html
+    report = (tmp_path / "results" / "report.md").read_text(encoding="utf-8")
+    assert "not benchmark evidence" in report
+    assert "permutation" in report
 
 
 def test_board_rejects_a_missing_summary(tmp_path: Path):
@@ -83,7 +86,7 @@ def test_cli_smoke_and_unknown_names(tmp_path: Path, capsys: pytest.CaptureFixtu
             "--task",
             "synthetic-seg",
             "--arms",
-            "unet,rf,index",
+            "index,logistic,rf",
             "--seeds",
             "2",
             "--out",
@@ -92,9 +95,10 @@ def test_cli_smoke_and_unknown_names(tmp_path: Path, capsys: pytest.CaptureFixtu
     )
     assert status == 0
     assert (out / "summary.json").is_file()
+    assert (out / "report.md").is_file()
     captured = capsys.readouterr()
     assert "selected baseline" in captured.out
-    assert "reference spatial hook" in captured.out
+    assert "not benchmark evidence" in captured.out
     status = main(["board", "build", str(out), "--out", str(site)])
     assert status == 0
     assert (site / "index.html").is_file()

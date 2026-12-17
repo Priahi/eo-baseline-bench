@@ -1,4 +1,4 @@
-"""Baselines, the spatial hook, and the frozen-encoder adapter."""
+"""Classical baselines and the callable model arm."""
 
 from __future__ import annotations
 
@@ -6,18 +6,18 @@ import numpy as np
 import pytest
 
 from eo_baseline_bench.arms import (
+    CallableArm,
     ConstantArm,
     EncoderTrainModeError,
-    FoundationAdapter,
-    FrozenEncoder,
+    LogisticArm,
     PersistenceArm,
     RandomForestArm,
-    ReferenceSpatialHook,
+    RidgeArm,
     SpectralIndexArm,
-    UNetHook,
-    _conv_same,
 )
+from eo_baseline_bench.catalog import make_arm
 from eo_baseline_bench.metrics import binary_iou
+from eo_baseline_bench.models import EmbeddingAdapter
 from eo_baseline_bench.tasks import synthetic_change, synthetic_segmentation
 from eo_baseline_bench.types import Batch
 
@@ -109,58 +109,65 @@ def test_predict_before_select_is_refused():
         arm.predict(task.batch())
 
 
-def test_convolution_laplacian_on_a_constant_and_a_spike():
-    constant = np.ones((1, 5, 5, 1))
-    kernel = np.zeros((1, 3, 3, 1))
-    kernel[0, :, :, 0] = -1.0
-    kernel[0, 1, 1, 0] = 8.0
-    assert np.allclose(_conv_same(constant, kernel), 0.0)
-    spike = np.zeros((1, 5, 5, 1))
-    spike[0, 2, 2, 0] = 1.0
-    response = _conv_same(spike, kernel)
-    assert response[0, 2, 2, 0] == pytest.approx(8.0)
-    assert response[0, 2, 1, 0] == pytest.approx(-1.0)
-
-
-def test_spatial_hook_keeps_frozen_filters_across_resets():
+def test_logistic_and_ridge_recover_the_ndvi_rule_on_held_out_tiles():
     task = synthetic_segmentation()
-    arm = ReferenceSpatialHook(n_filters=2, encoder_seed=3)
-    first = task.split(0)
-    second = task.split(1)
-    arm.fit(first.train, seed=0)
-    held = arm.kernels.copy()
-    arm.reset()
-    arm.fit(second.train, seed=1)
-    assert np.array_equal(arm.kernels, held)
-    assert arm.predict_scores(second.test).shape == second.test.labels.shape
+    split = task.split(0)
+    for arm in (LogisticArm(), RidgeArm()):
+        arm.fit(split.train, seed=0)
+        arm.select(split.val)
+        score = binary_iou(split.test.labels, arm.predict(split.test))
+        assert score > 0.9
+        again = type(arm)()
+        again.fit(split.train, seed=0)
+        again.select(split.val)
+        assert np.allclose(arm.predict_scores(split.test), again.predict_scores(split.test))
 
 
-def test_foundation_encoder_weights_do_not_change_between_seeds():
+def test_embedding_adapter_requires_an_encoder_and_fits_the_supplied_map():
+    with pytest.raises(TypeError):
+        EmbeddingAdapter(None)  # type: ignore[arg-type]
+
+    def encoder(images: np.ndarray) -> np.ndarray:
+        nir = images[..., 3]
+        red = images[..., 2]
+        ndvi = (nir - red) / np.maximum(nir + red, 1e-8)
+        return ndvi[..., None]
+
     task = synthetic_segmentation()
-    arm = FoundationAdapter(embed_dim=4, encoder_seed=11)
-    first = task.split(0)
-    second = task.split(1)
-    arm.fit(first.train, seed=0)
-    held = np.array(arm.encoder.weight, copy=True)
-    arm.reset()
-    arm.fit(second.train, seed=1)
-    assert np.array_equal(arm.encoder.weight, held)
+    split = task.split(0)
+    arm = EmbeddingAdapter(encoder, name="ndvi-map")
+    arm.fit(split.train, seed=0)
+    arm.select(split.val)
+    assert binary_iou(split.test.labels, arm.predict(split.test)) > 0.95
+    assert arm.implementation == "embedding-adapter"
 
 
-def test_foundation_refuses_an_encoder_left_in_train_mode():
-    class StuckEncoder(FrozenEncoder):
-        def eval(self):
-            return self
+def test_embedding_adapter_refuses_train_mode():
+    class Stuck:
+        def __init__(self) -> None:
+            self.training = True
 
-    encoder = StuckEncoder(4, 3, seed=0)
-    encoder.train(True)
-    arm = FoundationAdapter(encoder=encoder)
+        def eval(self) -> None:
+            return None
+
+    def encoder(images: np.ndarray) -> np.ndarray:
+        return images[..., :1]
+
+    arm = EmbeddingAdapter(encoder, module=Stuck(), name="stuck")
     batch = synthetic_segmentation().batch()
     with pytest.raises(EncoderTrainModeError, match="train mode"):
         arm.fit(batch, seed=0)
 
 
-def test_unet_hook_refuses_train_mode_and_only_fits_on_the_batch_it_is_given():
+def test_packaged_names_do_not_build_a_fake_foundation_model():
+    with pytest.raises(ValueError, match="unknown arm"):
+        make_arm("foundation")
+    logistic = make_arm("logistic")
+    assert logistic.implementation == "pixel-logistic"
+    assert make_arm("ridge").implementation == "pixel-ridge"
+
+
+def test_callable_arm_refuses_train_mode_and_only_fits_on_the_batch_it_is_given():
     seen: dict = {}
 
     class StuckModule:
@@ -174,7 +181,7 @@ def test_unet_hook_refuses_train_mode_and_only_fits_on_the_batch_it_is_given():
         seen["ids"] = batch.ids
         seen["seed"] = seed
 
-    hook = UNetHook(
+    hook = CallableArm(
         score_fn=lambda batch: np.zeros(batch.labels.shape),
         fit_fn=fit_fn,
         module=StuckModule(),
@@ -194,7 +201,7 @@ def test_unet_hook_refuses_train_mode_and_only_fits_on_the_batch_it_is_given():
         def eval(self):
             self.training = False
 
-    healthy = UNetHook(
+    healthy = CallableArm(
         score_fn=lambda batch: batch.images[..., 3],
         module=HealthyModule(),
         name="healthy",

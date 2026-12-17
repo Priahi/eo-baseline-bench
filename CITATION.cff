@@ -4,6 +4,7 @@ message: If you use this software, please cite it.
 type: software
 authors:
   - given-names: Parsa
+    family-names: Riahi
     website: https://parsariahi.com
 repository-code: https://github.com/Priahi/eo-baseline-bench
 url: https://parsariahi.com

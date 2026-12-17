@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
 
 MetricName = str
+MetricFn = Callable[[np.ndarray, np.ndarray], float]
 
 
 def binary_iou(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -40,7 +42,7 @@ def binary_accuracy(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     return float(np.mean(truth == pred))
 
 
-METRICS: dict[str, callable] = {
+METRICS: dict[str, MetricFn] = {
     "iou": binary_iou,
     "f1": binary_f1,
     "accuracy": binary_accuracy,

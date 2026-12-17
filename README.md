@@ -1,152 +1,195 @@
 # eo-baseline-bench
 
-Every Earth-observation model is scored against cheap answers, on the same pixels, over several seeds.
+Paired, multi-seed evaluation for binary Earth-observation segmentation and change models. Every arm in a run shares one train, validation, and test split per seed. Thresholds are chosen on validation. Test labels are used only to score. A model is compared with the cheap baseline that had the best mean validation score.
 
-The cheap answers are an all-negative map, an all-positive map, a spectral-index threshold tuned on validation, a per-pixel random forest, and a no-change rule for change tasks. A model has to beat those baselines on the held-out tiles. The headline is descriptive (strictly ahead on at least two thirds of the seeds). The confirmatory test is a paired Wilcoxon signed-rank test, with Benjamini-Hochberg control across the models in the run.
+The packaged generators `synthetic-seg`, `synthetic-spatial`, and `synthetic-change` are smoke fixtures for CI and local checks. They are not satellite scenes, and a score on them is not benchmark evidence.
 
-Write-ups and roadmap: [parsariahi.com](https://parsariahi.com)
+Author: Parsa Riahi. Notes: [parsariahi.com](https://parsariahi.com). Repository: [Priahi/eo-baseline-bench](https://github.com/Priahi/eo-baseline-bench).
 
-## Headline table
-
-Synthetic fixtures, five seeds, intersection-over-union, validation margin 0.01. `unet` is the frozen convolutional hook. `foundation` is the frozen random projection. Neither is a trained U-Net or a pretrained foundation model. `delta` is the test mean minus the validation-picked baseline.
-
-On `synthetic-seg` the label is an NDVI cut. The index is the selected baseline (test IoU 0.994). The projection is 0.003 IoU behind it (1 of 5 seeds ahead, one-sided p 0.69). The spatial hook is 0.027 behind (0 of 5, p 1). All-negative scores 0. All-positive scores 0.317. The run routes to the index. A heavier arm is not owed a win on a ratio.
-
-On `synthetic-spatial` the label is a Laplacian. The spatial hook reaches test IoU 0.845 against a forest at 0.474 (5 of 5 seeds, p 1/32) and is the routed arm. The per-pixel projection also wins 5 of 5 seeds against the forest, and the same minimum p-value, with a mean gap of about 0.010 IoU. Five seeds cannot separate a tiny consistent edge from a large one; read the means beside the p-value.
-
-On `synthetic-change` the index (0.993) and the forest (1.000) both solve the fixture. Persistence, which predicts no change, scores 0. Validation saturates for the index, the forest, and both hooks, so routing breaks the tie on declared cost and keeps the index. The hooks do not beat that index on test (one-sided p 0.875 and p 1).
-
-| Task | Arm | Test IoU | Delta vs picked baseline | Seeds ahead of best baseline | FDR p | Routed |
-| --- | --- | ---: | ---: | ---: | ---: | --- |
-| synthetic-seg | index | 0.994 | 0 | 0/5 |  | yes |
-| synthetic-seg | rf | 0.990 | -0.004 | 0/5 |  |  |
-| synthetic-seg | foundation | 0.991 | -0.003 | 1/5 | 1 |  |
-| synthetic-seg | unet | 0.967 | -0.027 | 0/5 | 1 |  |
-| synthetic-spatial | unet | 0.845 | +0.371 | 5/5 | 0.031 | yes |
-| synthetic-spatial | foundation | 0.484 | +0.010 | 5/5 | 0.031 |  |
-| synthetic-spatial | rf | 0.474 | 0 | 0/5 |  |  |
-| synthetic-spatial | index | 0.417 | -0.057 | 0/5 |  |  |
-| synthetic-change | rf | 1.000 | +0.007 | 0/5 |  |  |
-| synthetic-change | index | 0.993 | 0 | 0/5 |  | yes |
-| synthetic-change | unet | 0.989 | -0.004 | 0/5 | 1 |  |
-| synthetic-change | foundation | 0.982 | -0.011 | 0/5 | 1 |  |
-| synthetic-change | persistence | 0.000 | -0.993 | 0/5 |  |  |
-
-The picked baseline is the index on the ratio and change fixtures, and the forest on the Laplacian fixture. FDR is across the model arms of that run. With five seeds the smallest one-sided exact p-value is 1/32, so an FDR of 0.031 means "ahead on every seed," not "the gap is large."
+## Install
 
 ```bash
-ebb run --task synthetic-seg --arms unet,rf,index,foundation,all-negative,all-positive --seeds 5
-ebb run --task synthetic-spatial --arms unet,rf,index,foundation --seeds 5
-ebb run --task synthetic-change --arms unet,rf,index,persistence,foundation --seeds 5
+pip install eo-baseline-bench
 ```
+
+Python 3.11 or newer. Optional extras:
+
+```bash
+pip install "eo-baseline-bench[torch]"    # trainable U-Net
+pip install "eo-baseline-bench[timm]"     # frozen timm trunk plus a pixel head
+pip install "eo-baseline-bench[geo]"      # GeoTIFF chips via tifffile
+pip install "eo-baseline-bench[parquet]"  # per-seed Parquet output
+```
+
+rasterio is used for GeoTIFF when it is already installed. The `geo` extra installs tifffile, which reads the pixel array without a GDAL build.
 
 ## Quick start
 
+Smoke check, not a benchmark:
+
 ```bash
-pip install -e ".[dev]"
-ebb run --task synthetic-seg --arms unet,rf,index --seeds 5
-ebb board build results/ --out site/
+ebb run --task synthetic-seg --arms index,logistic,rf --seeds 2 --out results
+ebb board build results --out site
 ```
 
+`results/report.md` and `results/summary.json` are the comparison. `results/summary.csv` is the same table. `results/per_seed.jsonl` is one row per arm and seed. `results/routing.json` is the validation-only deployment choice. With the parquet extra, the runner also writes `results/per_seed.parquet`.
+
+## Your dataset
+
+`.npz` archive. `images` is float `(N, H, W, C)`. `labels` is `(N, H, W)` with values 0 or 1. `images_t0` is the earlier date for a change task.
+
 ```python
-from eo_baseline_bench import (
-    ReferenceSpatialHook,
-    RandomForestArm,
-    SpectralIndexArm,
-    run,
-    synthetic_segmentation,
+import numpy as np
+
+np.savez(
+    "chips.npz",
+    images=images,
+    labels=labels,
+    band_names=np.array(["blue", "green", "red", "nir"]),
+    ids=np.array(["tile-a", "tile-b", "tile-c", "tile-d"]),
+    groups=np.array(["site-1", "site-1", "site-2", "site-3"]),
+    name=np.array("my-site"),
+    kind=np.array("segmentation"),
+    licence=np.array("CC-BY-4.0"),
+    licence_note=np.array("Terms copied from the dataset you loaded."),
+    description=np.array("Local chips."),
 )
+```
+
+Arrays are loaded with `allow_pickle=False`.
+
+Chip directory:
+
+```text
+dataset/images/<id>.npy
+dataset/labels/<id>.npy
+dataset/images_t0/<id>.npy    # optional, same ids, required for kind "change"
+dataset/meta.json             # optional
+dataset/groups.csv            # optional header: id,group
+```
+
+`.npy` chips are channels-last `(H, W)` or `(H, W, C)`. rasterio reads a GeoTIFF band axis directly. tifffile is the fallback: it treats the one axis of length at most 16 that is smaller than the other two as the bands, and asks for a `.npy` chip when that axis is ambiguous. `meta.json` may set `name`, `kind` (`segmentation` or `change`), `licence`, `licence_note`, `bands`, `description`, and `role`. Unknown keys are rejected.
+
+`groups.csv` keeps every chip from one group in a single split, so a site or block does not land in both train and test. Without groups, tiles are permuted independently. That can leak spatially adjacent chips. A spatial split needs at least three groups.
+
+```python
+from eo_baseline_bench import LogisticArm, RidgeArm, SpectralIndexArm, load_chips, load_npz, run
 
 result = run(
-    synthetic_segmentation(),
-    [SpectralIndexArm(), RandomForestArm(), ReferenceSpatialHook()],
+    load_npz("chips.npz"),
+    [SpectralIndexArm(), LogisticArm(), RidgeArm()],
     seeds=(0, 1, 2, 3, 4),
 )
 print(result.text())
 ```
 
-`results/summary.csv` is the comparison table. `results/per_seed.jsonl` is one row per arm and seed. `results/routing.json` is the validation-only choice. With `pip install -e ".[parquet]"`, the runner also writes `results/per_seed.parquet`.
+`load_chips("dataset")` reads a directory. `resolve_task` loads a path when it exists and otherwise builds a smoke fixture by name.
 
-## Why baselines first
+Record the dataset licence in the file. This package does not download imagery.
 
-A leaderboard that only ranks large encoders cannot tell a buyer whether the encoder beat a band ratio. This harness keeps the cheap arms in the same run: one split per seed, shared by every arm, test labels untouched until the score is computed. Operating points (the index, the forest cut, a model's decision threshold) are chosen on validation. The baseline used in the paired test is the one with the best mean validation score, with declared cost then name as tie breaks. Test scores do not pick that baseline.
+## Baselines
 
-Routing answers a different question: what would be deployed. The routed arm is the cheapest arm whose validation mean is within `--margin` (default 0.01 IoU) of the best validation mean. Collapsed arms are not eligible. Validation scores of a tuned threshold are optimistic; the table's test mean is the number to quote.
+All of these are fit or tuned on the training and validation splits. None of them is a stand-in for a neural net.
 
-## What the columns mean
-
-- **test mean / std**: mean and sample standard deviation of the test metric across seeds.
-- **beats best baseline**: seeds whose test score is strictly above the best baseline on that same seed.
-- **two-thirds**: a model column. True when that fraction is at least 2/3 and the arm did not collapse. With five seeds this means at least four.
-- **Wilcoxon p**: one-sided signed-rank p-value for a positive shift against the validation-picked baseline. Zeros are dropped. For 16 or fewer non-zero pairs the tail is exact; beyond that it is a normal approximation with the tie correction. Five equal positive differences have p = 1/32.
-- **FDR p**: Benjamini-Hochberg adjusted p-value across the model arms in the run.
-- **collapsed**: the validation map was degenerate. See below.
-- **ms/tile**: wall time of `predict` on the test tiles, divided by the tile count. **cost** is a declared rank (0 constant, 1 index, 2 forest, 5 spatial hook, 8 foundation adapter), not a price.
-
-## How the guard works
-
-On a mixed class prior (between 5% and 95% positive by default) a **model** fails when any of these hold on the validation epoch:
-
-- the hard map is a single class, or the hard positive rate is 0 or 1
-- the arm emits probabilities and those probabilities span less than 0.05
-- the arm emits probabilities, mean pixel entropy is under 0.05 bits, and the mean probability is more than 0.25 away from the class prior
-- predictions are non-finite
-
-The same check runs on batches of `--batch-size` tiles (default 4). By default the arm fails on a batch vote only when every batch fails, so one awkward batch does not wipe out a healthy epoch. Constant baselines are exempt: an all-negative map is a baseline, not a broken fit. `--on-collapse flag` records the failure and continues. `--on-collapse raise` stops the run.
-
-Frozen encoders are a separate check. `FoundationAdapter` and `UNetHook` call `eval()` before scoring when the wrapped module has it. If `training` is still true, they refuse to score. Dropout and batch-norm left in train mode will not be silently averaged into the table.
-
-## Adding a task
-
-Implement a `Task` with a `manifest` (name, kind, licence, band names) and `split(seed) -> Split`. `Batch.images` is `(N, H, W, C)`, `labels` is `(N, H, W)` with values 0 or 1, and a change task also sets `images_t0`. The packaged tasks are generators, not redistributed satellite scenes:
-
-| Task | Licence | Label |
+| CLI name | What it fits | Declared cost |
 | --- | --- | --- |
-| `synthetic-seg` | synthetic, generated here | `NDVI > 0.25` |
-| `synthetic-spatial` | synthetic, generated here | Laplacian of a smooth field |
-| `synthetic-change` | synthetic, generated here | absolute NDVI change above 0.15 |
+| `all-negative`, `all-positive` | Constant map | 0 |
+| `persistence` | Empty change map | 0 |
+| `index` | Threshold on NDVI, NDWI, NDBI, or NBR, chosen on validation. Change tasks use the absolute index difference. Bands are looked up by name. | 1 |
+| `logistic` | L2 logistic regression on bands, available indices, and 3x3 means | 2 |
+| `ridge` | Ridge regression on the same columns | 2 |
+| `rf` | Per-pixel random forest on the same columns. Leaves are class frequencies. | 2 |
 
-Indices look up `blue`, `green`, `red`, `nir`, and `swir` by name. A channel permutation that keeps those names is the same index. A permutation that renames them is a different measurement, and the index arm will say which band is missing.
+`cost` is a declared rank used only when routing breaks a tie inside the validation margin. It is not a price and not a measured runtime. `ms/tile` in the report is the measured `predict` time.
 
-A public dataset adapter belongs in this table only after its licence is read and recorded on the manifest. This package does not download one.
+## Your model
 
-## Adding an arm
-
-Subclass `Arm`, or use `UNetHook` and pass callables. `fit` receives the train batch. `select` receives the validation batch. `predict_scores` returns one score per pixel. The runner applies the validation threshold itself.
+`CallableArm` is the plug-in for a model you already train. `score_fn` returns one score per pixel. `fit_fn`, when set, sees only the batch the runner passes.
 
 ```python
-import numpy as np
-from eo_baseline_bench import SpectralIndexArm, UNetHook, run, synthetic_segmentation
+from eo_baseline_bench import CallableArm, SpectralIndexArm, run
 
-def score_fn(batch):
-    return batch.images[..., 3]  # the nir band, by position in this fixture
+def fit(batch, seed):
+    model.fit(batch, seed)
 
-arm = UNetHook(score_fn=score_fn, name="nir-only", cost=5.0)
-run(synthetic_segmentation(), [SpectralIndexArm(), arm], seeds=(0, 1, 2, 3, 4))
+def score(batch):
+    return model.predict(batch)
+
+run(task, [SpectralIndexArm(), CallableArm(score, fit, name="mine", cost=5.0)])
 ```
 
-Set `kind = "baseline"` for a cheap answer that should enter the baseline pool, and `scores_are_probabilities = True` when the scores are already in `[0, 1]` and should be entropy-checked. `cost` is the routing rank: lower is cheaper.
+If `module` has `eval`, it is called before scoring. If `training` is still true after that, scoring is refused.
 
-The CLI names are `all-negative`, `all-positive`, `persistence`, `index`, `rf`, `unet`, and `foundation`. `unet` builds `ReferenceSpatialHook` (frozen random 3×3 filters, a Laplacian of each band, a ridge head). `foundation` builds `FoundationAdapter` (frozen random projection, ridge head). Pass your own module to those classes when you have one. The result file records `implementation`, so a reference hook is not reported as a trained U-Net.
+`TorchUNet` trains a two-level U-Net on the train split for each seed, then switches to eval. The default device is CPU. A change batch stacks the two dates on the channel axis. The implementation string is `torch-unet`. This is the network trained in the run, not a published checkpoint.
+
+```python
+from eo_baseline_bench import TorchUNet, load_chips, run
+
+run(load_chips("dataset"), [TorchUNet(epochs=8)], seeds=(0, 1))
+```
+
+The CLI name `unet` builds that class and exits with an error when PyTorch is not installed.
+
+`EmbeddingAdapter` fits a ridge or logistic head on feature maps from an encoder you pass in. A NumPy callable takes `(N, H, W, C)` and returns `(N, H, W, D)`. A torch module takes `(N, C, H, W)` and returns `(N, D, h, w)`; smaller maps are nearest-neighbor upsampled to the chip. There is no default encoder.
+
+```python
+from eo_baseline_bench import EmbeddingAdapter
+
+arm = EmbeddingAdapter(my_encoder, name="my-encoder", head="logistic")
+```
+
+`TimmEncoderAdapter` freezes a timm feature trunk and fits the same kind of pixel head. `pretrained` defaults to false, so the constructor does not download weights. `pretrained=True` asks timm to fetch that model's published checkpoint. `pretrained=false` in the implementation string means the trunk was not loaded from a checkpoint. The chip has to be large enough for that trunk. A heavily pooled map is upsampled back to the label grid, which repeats one vector across the chip.
+
+```python
+from eo_baseline_bench import TimmEncoderAdapter
+
+arm = TimmEncoderAdapter("resnet18", pretrained=False)
+```
+
+There is no CLI arm named `foundation`.
+
+## What the comparison does
+
+For each seed the runner draws one split and reuses it for every arm. It calls `fit` on train, `select` on validation, and scores the test split once. The collapse guard runs on validation predictions. Constant baselines are exempt, because an all-negative map is a baseline rather than a failed fit.
+
+On a class prior between 5% and 95% positive, a model is marked collapsed when the hard map is a single class, when probability scores span less than 0.05, or when the mean pixel entropy is under 0.05 bits and the mean probability is more than 0.25 away from the class prior. Non-finite scores also collapse. `--on-collapse flag` records it and continues. `--on-collapse raise` stops the run.
+
+After all seeds:
+
+- The selected baseline is the baseline with the best mean validation score. Declared cost, then name, breaks ties. Test scores do not pick it.
+- Each model is paired with that baseline on the test metric. The report gives a one-sided Wilcoxon signed-rank p-value, a paired sign-flip permutation p-value, and a 95% percentile bootstrap interval for the mean paired difference.
+- Benjamini-Hochberg adjusts the Wilcoxon p-values across the model arms in the run. The permutation p-values are not a second family.
+- The headline column is descriptive: the test score is strictly above the best baseline on that same seed for at least two thirds of the seeds, and the arm did not collapse. It is not a p-value. With five seeds the bar is at least four.
+- Routing picks the cheapest non-collapsed arm whose validation mean is within `--margin` (default 0.01) of the best validation mean. That answers what would be deployed. Validation scores of a tuned threshold are optimistic. Quote the test mean.
+
+With 16 or fewer non-zero pairs, Wilcoxon and the sign-flip test are exact. Five equal positive differences have a one-sided p-value of 1/32. Read that next to the mean difference and the interval. A small p-value with a tiny interval near zero is a consistent small gap.
+
+## Smoke fixtures
+
+| Name | Label |
+| --- | --- |
+| `synthetic-seg` | `NDVI > 0.25` on generated blobs |
+| `synthetic-spatial` | Laplacian of a smooth field |
+| `synthetic-change` | absolute NDVI change above 0.15 inside a shifted patch |
+
+Indices look up `blue`, `green`, `red`, `nir`, and `swir` by name. A channel order that keeps those names is the same index. A rename is a different measurement, and the index arm reports the missing band.
+
+## Scope
+
+Binary masks only. Metrics are intersection-over-union, F1, and pixel accuracy. The package does not download a dataset, ship foundation weights, or turn a smoke fixture into a leaderboard. A public dataset belongs in a run only after its licence is written into the manifest. `TimmEncoderAdapter(..., pretrained=True)` is the one path that downloads weights, and only when you set that flag.
 
 ## Methods
 
 - Normalized difference, including NDVI: Rouse et al., 1974, monitoring vegetation systems in the Great Plains.
 - Random forests: Breiman, Machine Learning, 2001.
+- Bootstrap percentile interval: Efron, Annals of Statistics, 1979.
 - Wilcoxon signed-rank: Wilcoxon, Biometrics Bulletin, 1945.
+- Sign-flip randomization of paired differences.
 - False discovery rate: Benjamini and Hochberg, Journal of the Royal Statistical Society B, 1995.
-
-Related public benchmarks (geo-bench, GEO-Bench-2, PANGAEA) compare learned encoders across datasets. This package is the cheap-baseline column and the paired test, run on fixtures you can regenerate offline.
 
 ## Cite
 
-Software citation is in `CITATION.cff`. Repository: [Priahi/eo-baseline-bench](https://github.com/Priahi/eo-baseline-bench). The project page is [parsariahi.com](https://parsariahi.com).
-
-## Roadmap
-
-- Adapters for public segmentation sets, each with a licence line filled from that dataset's terms.
-- A documented place to hang a TorchGeo or TerraTorch backbone on `UNetHook` without a new runner.
-- The same summary columns (two-thirds, Wilcoxon, FDR, collapse, milliseconds per tile) on those tasks.
+Software citation is in `CITATION.cff`.
 
 ## Licence
 

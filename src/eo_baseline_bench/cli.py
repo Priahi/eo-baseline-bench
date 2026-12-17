@@ -6,11 +6,11 @@ import argparse
 import sys
 
 from eo_baseline_bench import __version__
-from eo_baseline_bench.arms import make_arm
 from eo_baseline_bench.board import build_board
+from eo_baseline_bench.catalog import make_arm
+from eo_baseline_bench.data import resolve_task
 from eo_baseline_bench.guard import CollapseError
 from eo_baseline_bench.runner import run, write_results
-from eo_baseline_bench.tasks import task_by_name
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -23,15 +23,15 @@ def main(argv: list[str] | None = None) -> int:
             return _run(args)
         if args.command == "board":
             return _board(args)
-    except (CollapseError, FileNotFoundError, ValueError) as exc:
+    except (CollapseError, FileNotFoundError, ImportError, ValueError) as exc:
         print(f"ebb: {exc}", file=sys.stderr)
         return 2 if isinstance(exc, CollapseError) else 1
     parser.error(f"unknown command {args.command!r}")
     return 2
 
 
-def _run(args) -> int:
-    task = task_by_name(args.task)
+def _run(args: argparse.Namespace) -> int:
+    task = resolve_task(args.task)
     names = [part.strip() for part in args.arms.split(",") if part.strip()]
     if not names:
         raise ValueError("--arms did not list any arm")
@@ -64,7 +64,7 @@ def _run(args) -> int:
     return 0
 
 
-def _board(args) -> int:
+def _board(args: argparse.Namespace) -> int:
     if args.board_command != "build":
         raise ValueError("board requires the 'build' subcommand")
     page = build_board(args.results, args.out)
@@ -80,9 +80,23 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"eo-baseline-bench {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    run_parser = sub.add_parser("run", help="Evaluate arms on one synthetic task")
-    run_parser.add_argument("--task", required=True, help="synthetic-seg, synthetic-spatial, or synthetic-change")
-    run_parser.add_argument("--arms", required=True, help="Comma-separated names, for example unet,rf,index")
+    run_parser = sub.add_parser("run", help="Evaluate arms on one task")
+    run_parser.add_argument(
+        "--task",
+        required=True,
+        help=(
+            "Smoke fixture (synthetic-seg, synthetic-spatial, synthetic-change) "
+            "or a path to an .npz file or chip directory"
+        ),
+    )
+    run_parser.add_argument(
+        "--arms",
+        required=True,
+        help=(
+            "Comma-separated names: index, logistic, ridge, rf, unet, "
+            "all-negative, all-positive, persistence"
+        ),
+    )
     run_parser.add_argument("--seeds", type=int, default=5, help="Number of seeds: 0 .. n-1")
     run_parser.add_argument("--metric", default="iou", choices=("iou", "f1", "accuracy"))
     run_parser.add_argument("--out", default="results", help="Directory for the result tables")

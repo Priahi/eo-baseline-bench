@@ -9,6 +9,7 @@ from __future__ import annotations
 import html
 import json
 from pathlib import Path
+from typing import Any
 
 from eo_baseline_bench.runner import SCHEMA_VERSION
 
@@ -33,7 +34,7 @@ def build_board(results: str | Path, out_dir: str | Path) -> Path:
     return page
 
 
-def render_html(payload: dict) -> str:
+def render_html(payload: dict[str, Any]) -> str:
     """Render a summary payload. Arm names are escaped."""
 
     rows = payload.get("rows") or []
@@ -47,7 +48,21 @@ def render_html(payload: dict) -> str:
     reason = _esc(routing.get("reason", ""))
     licence = _esc(payload.get("licence", ""))
     licence_note = _esc(payload.get("licence_note", ""))
+    fixture = ""
+    if payload.get("role") == "fixture":
+        fixture = "<p>This run used a synthetic smoke fixture. It is not benchmark evidence.</p>"
     body_rows = "\n".join(_row_html(row) for row in rows)
+    footer_two_thirds = (
+        "The two-thirds column is descriptive. The test score strictly beat the best "
+        "baseline on that seed for at least two thirds of the seeds, and the arm did not collapse."
+    )
+    footer_tests = (
+        "The Wilcoxon column is a one-sided paired signed-rank test against the baseline "
+        "chosen on validation. FDR is Benjamini-Hochberg across those Wilcoxon p-values. "
+        "The permutation column is a paired sign-flip test and is not a second FDR family. "
+        "Delta CI is a percentile bootstrap of the mean paired difference. "
+        "Routing uses validation means only."
+    )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -113,8 +128,10 @@ def render_html(payload: dict) -> str:
 <body>
 <main>
   <h1>eo-baseline-bench</h1>
-  <p class="lede">Every model is scored against the cheap baselines on the same tiles, over the same seeds.</p>
-  <p>Write-ups and roadmap: <a href="https://parsariahi.com">parsariahi.com</a></p>
+  <p class="lede">Every model is scored against the cheap baselines on the same tiles,
+  over the same seeds.</p>
+  <p>Notes: <a href="https://parsariahi.com">parsariahi.com</a></p>
+  {fixture}
   <p class="meta">Task {task} · metric {metric} · seeds {seeds} · validation-picked baseline {baseline}</p>
   <p class="meta">Routed arm {routed}. {reason}</p>
   <table>
@@ -128,6 +145,8 @@ def render_html(payload: dict) -> str:
         <th>Beats best baseline</th>
         <th>Two-thirds</th>
         <th>Wilcoxon p</th>
+        <th>Permutation p</th>
+        <th>Delta CI</th>
         <th>FDR p</th>
         <th>Collapsed</th>
         <th>ms/tile</th>
@@ -139,7 +158,8 @@ def render_html(payload: dict) -> str:
     </tbody>
   </table>
   <footer>
-    <p>The two-thirds column is descriptive: the test score strictly beat the best baseline on that seed for at least two thirds of the seeds, and the arm did not collapse. The Wilcoxon column is a one-sided paired signed-rank test against the baseline chosen on validation. FDR is Benjamini-Hochberg across the model arms in this file. Routing uses validation means only.</p>
+    <p>{footer_two_thirds}</p>
+    <p>{footer_tests}</p>
     <p>Licence recorded for this task: {licence}. {licence_note}</p>
   </footer>
 </main>
@@ -148,7 +168,7 @@ def render_html(payload: dict) -> str:
 """
 
 
-def _row_html(row: dict) -> str:
+def _row_html(row: dict[str, Any]) -> str:
     routed = ' class="routed"' if row.get("routed") else ""
     beats = row.get("seeds_beating_best_on_seed")
     n_seeds = row.get("n_seeds")
@@ -163,6 +183,8 @@ def _row_html(row: dict) -> str:
         f"<td>{_esc(beat_text)}</td>"
         f"<td>{_claim(row.get('headline_two_thirds'))}</td>"
         f"<td>{_num(row.get('wilcoxon_p_greater'), digits=4)}</td>"
+        f"<td>{_num(row.get('permutation_p_greater'), digits=4)}</td>"
+        f"<td>{_ci(row)}</td>"
         f"<td>{_num(row.get('fdr_p'), digits=4)}</td>"
         f"<td>{_failure(row.get('collapsed'))}</td>"
         f"<td>{_num(row.get('predict_ms_per_tile'))}</td>"
@@ -171,29 +193,37 @@ def _row_html(row: dict) -> str:
     )
 
 
-def _claim(value) -> str:
+def _claim(value: Any) -> str:
     """Green when a model clears the two-thirds bar, red when it does not."""
 
     if value is None:
-        return '<span class="meta">—</span>'
+        return '<span class="meta">n/a</span>'
     if value:
         return '<span class="yes">yes</span>'
     return '<span class="no">no</span>'
 
 
-def _failure(value) -> str:
+def _failure(value: Any) -> str:
     """Red when the arm collapsed. A clean arm stays uncoloured."""
 
     if value is None:
-        return '<span class="meta">—</span>'
+        return '<span class="meta">n/a</span>'
     if value:
         return '<span class="no">yes</span>'
     return "no"
 
 
-def _num(value, digits: int = 3) -> str:
+def _ci(row: dict[str, Any]) -> str:
+    low = row.get("delta_ci_low")
+    high = row.get("delta_ci_high")
+    if low is None or high is None:
+        return "n/a"
+    return _esc(f"[{float(low):.3f}, {float(high):.3f}]")
+
+
+def _num(value: Any, digits: int = 3) -> str:
     if value is None or value == "":
-        return "—"
+        return "n/a"
     try:
         number = float(value)
     except (TypeError, ValueError):
@@ -203,5 +233,5 @@ def _num(value, digits: int = 3) -> str:
     return _esc(f"{number:.{digits}f}")
 
 
-def _esc(value) -> str:
+def _esc(value: Any) -> str:
     return html.escape("" if value is None else str(value), quote=True)

@@ -1,20 +1,18 @@
-"""Classical baselines and model hooks.
+"""Classical baselines and a callable model arm.
 
 Baselines
     ``all-negative``, ``all-positive``, and ``persistence`` emit a fixed map.
     ``index`` tunes a normalized-difference threshold on validation.
-    ``rf`` is a per-pixel random forest on bands and indices (Breiman, 2001),
-    with the probability cut also chosen on validation.
+    ``logistic`` and ``ridge`` fit on per-pixel bands, indices, and 3x3 means.
+    ``rf`` is a per-pixel random forest on those same columns (Breiman, 2001).
+    The probability or score cut is chosen on validation.
 
 Models
-    ``UNetHook`` is the plug-in for a real spatial network. The CLI name
-    ``unet`` builds ``ReferenceSpatialHook``: frozen 3x3 filters, a Laplacian
-    of each band, and a linear head. It is a deterministic stand-in so the
-    harness runs offline. It is not a trained U-Net.
-    ``FoundationAdapter`` freezes an encoder and fits only a linear head.
-    Before it scores, the encoder is put in eval mode. If ``training`` is
-    still true, scoring is refused. The packaged encoder is a frozen random
-    projection, not a geospatial foundation model.
+    ``CallableArm`` runs a fit function and a score function the caller
+    supplies. Optional PyTorch UNet, timm, and embedding adapters live in
+    ``eo_baseline_bench.models`` and are constructed only when their
+    dependencies are installed. This module does not register a frozen
+    random filter bank or a random projection as a UNet or a foundation model.
 """
 
 from __future__ import annotations
@@ -25,20 +23,27 @@ from dataclasses import dataclass
 import numpy as np
 
 from eo_baseline_bench.indices import available_indices, design_matrix, index_image
+from eo_baseline_bench.linear import (
+    fit_logistic,
+    fit_ridge,
+    predict_logistic,
+    predict_ridge,
+    subsample_rows,
+)
 from eo_baseline_bench.metrics import (
     METRICS,
     OperatingPoint,
     apply_operating_point,
     select_operating_point,
 )
-from eo_baseline_bench.types import Batch
+from eo_baseline_bench.types import Batch, Kind
 
 FitFn = Callable[[Batch, int], None]
 ScoreFn = Callable[[Batch], np.ndarray]
 
 
 class EncoderTrainModeError(RuntimeError):
-    """The frozen encoder was still in train mode when scoring was requested."""
+    """A module was still in train mode when scoring was requested."""
 
 
 class Arm:
@@ -49,12 +54,18 @@ class Arm:
     """
 
     name: str
-    kind: str
+    kind: Kind
     cost: float
     implementation: str
     scores_are_probabilities: bool
 
-    def __init__(self, name: str, kind: str, cost: float, implementation: str) -> None:
+    def __init__(self, name: str, kind: Kind, cost: float, implementation: str) -> None:
+        if kind not in ("baseline", "model"):
+            raise ValueError("kind must be 'baseline' or 'model'")
+        if not name or not implementation:
+            raise ValueError("name and implementation must be non-empty")
+        if cost < 0.0:
+            raise ValueError("cost must be >= 0")
         self.name = name
         self.kind = kind
         self.cost = cost
@@ -63,11 +74,7 @@ class Arm:
         self.reset()
 
     def reset(self) -> None:
-        """Drop fitted state that is allowed to change across seeds.
-
-        Frozen encoder weights are not fitted state. Subclasses that own them
-        should keep those weights across ``reset``.
-        """
+        """Drop fitted state that is allowed to change across seeds."""
 
         self._point = OperatingPoint(0.5, True, 0.0)
         self._selected = False
@@ -80,10 +87,7 @@ class Arm:
     def select(self, val: Batch, metric: str = "iou") -> None:
         """Choose the operating point on validation scores only."""
 
-        if metric not in METRICS:
-            known = ", ".join(sorted(METRICS))
-            raise ValueError(f"unknown metric {metric!r}; known metrics: {known}")
-        point = select_operating_point(self.predict_scores(val), val.labels, metric)
+        point = select_operating_point(self.predict_scores(val), val.labels, _metric(metric))
         self._point = point
         self._selected = True
 
@@ -169,23 +173,21 @@ class SpectralIndexArm(Arm):
         self.chosen_index = None
 
     def select(self, val: Batch, metric: str = "iou") -> None:
-        if metric not in METRICS:
-            known = ", ".join(sorted(METRICS))
-            raise ValueError(f"unknown metric {metric!r}; known metrics: {known}")
+        checked = _metric(metric)
         candidates = self._candidates(val)
         best_score = -1.0
         best_name: str | None = None
         best_point: OperatingPoint | None = None
-        for name in candidates:
-            scores = self._scores(val, name)
-            point = select_operating_point(scores, val.labels, metric)
+        for index_name in candidates:
+            scores = self._scores(val, index_name)
+            point = select_operating_point(scores, val.labels, checked)
             better = point.validation_score > best_score + 1e-12
             tie = abs(point.validation_score - best_score) <= 1e-12 and (
-                best_name is None or name < best_name
+                best_name is None or index_name < best_name
             )
             if better or tie:
                 best_score = point.validation_score
-                best_name = name
+                best_name = index_name
                 best_point = point
         if best_name is None or best_point is None:
             raise RuntimeError("spectral index selection did not produce an operating point")
@@ -201,7 +203,6 @@ class SpectralIndexArm(Arm):
 
     def _candidates(self, batch: Batch) -> tuple[str, ...]:
         if self.index_name != "auto":
-            # index_image raises with the missing band names.
             index_image(batch.images[:1], batch.band_names, self.index_name)
             return (self.index_name,)
         found = available_indices(batch.band_names)
@@ -220,6 +221,111 @@ class SpectralIndexArm(Arm):
         return np.abs(current - previous)
 
 
+class _LinearPixelArm(Arm):
+    """Shared train and score path for logistic and ridge pixel models."""
+
+    def __init__(
+        self,
+        name: str,
+        implementation: str,
+        *,
+        l2: float,
+        max_pixels: int,
+        max_iter: int | None,
+    ) -> None:
+        super().__init__(name=name, kind="baseline", cost=2.0, implementation=implementation)
+        if max_pixels < 1:
+            raise ValueError("max_pixels must be positive")
+        self.l2 = l2
+        self.max_pixels = max_pixels
+        self.max_iter = max_iter
+        self._mu: np.ndarray | None = None
+        self._sd: np.ndarray | None = None
+        self._coef: np.ndarray | None = None
+
+    def reset(self) -> None:
+        super().reset()
+        self._mu = None
+        self._sd = None
+        self._coef = None
+
+    def fit(self, train: Batch, seed: int) -> None:
+        features, targets = _pixel_rows(train, self.max_pixels, seed)
+        self._mu, self._sd, self._coef = self._fit(features, targets)
+
+    def predict_scores(self, batch: Batch) -> np.ndarray:
+        if self._coef is None or self._mu is None or self._sd is None:
+            raise RuntimeError(f"{self.name} must be fit() before predict_scores()")
+        features = design_matrix(batch.images, batch.band_names, batch.images_t0)
+        scores = self._predict(features, self._mu, self._sd, self._coef)
+        return scores.reshape(batch.labels.shape)
+
+    def _fit(self, features: np.ndarray, targets: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        raise NotImplementedError
+
+    def _predict(
+        self,
+        features: np.ndarray,
+        mu: np.ndarray,
+        sd: np.ndarray,
+        coef: np.ndarray,
+    ) -> np.ndarray:
+        raise NotImplementedError
+
+
+class LogisticArm(_LinearPixelArm):
+    """L2 logistic regression on per-pixel bands, indices, and 3x3 means."""
+
+    def __init__(
+        self,
+        l2: float = 1.0,
+        max_pixels: int = 8000,
+        max_iter: int = 30,
+        name: str = "logistic",
+    ) -> None:
+        super().__init__(
+            name,
+            "pixel-logistic",
+            l2=l2,
+            max_pixels=max_pixels,
+            max_iter=max_iter,
+        )
+        self.scores_are_probabilities = True
+
+    def _fit(self, features: np.ndarray, targets: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if self.max_iter is None:
+            raise RuntimeError("logistic max_iter is missing")
+        return fit_logistic(features, targets, l2=self.l2, max_iter=self.max_iter)
+
+    def _predict(
+        self,
+        features: np.ndarray,
+        mu: np.ndarray,
+        sd: np.ndarray,
+        coef: np.ndarray,
+    ) -> np.ndarray:
+        return predict_logistic(features, mu, sd, coef)
+
+
+class RidgeArm(_LinearPixelArm):
+    """Ridge regression on per-pixel bands, indices, and 3x3 means."""
+
+    def __init__(self, l2: float = 1e-2, max_pixels: int = 8000, name: str = "ridge") -> None:
+        super().__init__(name, "pixel-ridge", l2=l2, max_pixels=max_pixels, max_iter=None)
+
+    def _fit(self, features: np.ndarray, targets: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return fit_ridge(features, targets, l2=self.l2)
+
+    def _predict(
+        self,
+        features: np.ndarray,
+        mu: np.ndarray,
+        sd: np.ndarray,
+        coef: np.ndarray,
+    ) -> np.ndarray:
+        return predict_ridge(features, mu, sd, coef)
+
+
 @dataclass
 class _Node:
     value: float
@@ -232,9 +338,9 @@ class _Node:
 class RandomForestArm(Arm):
     """Per-pixel forest. Trees bootstrap rows and split on a random feature subset.
 
-    Candidate cut points are interior percentiles of the column at that node,
-    which keeps the fit small on tile-sized inputs. Leaf values are class
-    frequencies, so the forest score is a probability.
+    Features are the same pixel table as ``LogisticArm`` and ``RidgeArm``.
+    Candidate cut points are interior percentiles of the column at that node.
+    Leaf values are class frequencies, so the forest score is a probability.
     """
 
     def __init__(
@@ -245,7 +351,7 @@ class RandomForestArm(Arm):
         name: str = "rf",
         max_pixels: int = 8000,
     ) -> None:
-        if n_estimators < 1 or max_depth < 1 or min_leaf < 1:
+        if n_estimators < 1 or max_depth < 1 or min_leaf < 1 or max_pixels < 1:
             raise ValueError("forest settings must be positive")
         super().__init__(name=name, kind="baseline", cost=2.0, implementation="random-forest")
         self.scores_are_probabilities = True
@@ -260,15 +366,11 @@ class RandomForestArm(Arm):
         self._trees = []
 
     def fit(self, train: Batch, seed: int) -> None:
-        features, targets = _pixel_xy(train)
+        features, targets = _pixel_rows(train, self.max_pixels, seed)
         rng = np.random.default_rng(seed)
-        if features.shape[0] > self.max_pixels:
-            keep = rng.choice(features.shape[0], size=self.max_pixels, replace=False)
-            features = features[keep]
-            targets = targets[keep]
         trees: list[_Node] = []
         row_count = features.shape[0]
-        for _ in range(self.n_estimators):
+        for _tree in range(self.n_estimators):
             draw = rng.integers(0, row_count, size=row_count)
             trees.append(
                 _fit_tree(
@@ -284,7 +386,7 @@ class RandomForestArm(Arm):
     def predict_scores(self, batch: Batch) -> np.ndarray:
         if not self._trees:
             raise RuntimeError(f"{self.name} must be fit() before predict_scores()")
-        features, _targets = _pixel_xy(batch)
+        features = design_matrix(batch.images, batch.band_names, batch.images_t0)
         total = np.zeros(features.shape[0], dtype=np.float64)
         for tree in self._trees:
             total += _predict_tree(tree, features)
@@ -292,34 +394,38 @@ class RandomForestArm(Arm):
         return mean.reshape(batch.labels.shape)
 
 
-class UNetHook(Arm):
-    """Spatial model supplied by the caller.
+class CallableArm(Arm):
+    """User model: ``fit_fn`` sees the train batch, ``score_fn`` returns pixel scores.
 
-    ``score_fn`` maps a batch to scores shaped like the labels. ``fit_fn``,
-    when set, sees only the batch the runner passes (the train split).
-    If ``module`` has ``eval`` it is called before scoring. If ``training``
-    is still true afterwards, scoring is refused.
+    ``score_fn`` must return an array shaped like ``batch.labels``. If
+    ``module`` has ``eval``, it is called before scoring. If ``training`` is
+    still true afterwards, scoring is refused.
     """
 
     def __init__(
         self,
         score_fn: ScoreFn,
         fit_fn: FitFn | None = None,
+        *,
         module: object | None = None,
-        name: str = "unet",
+        name: str = "model",
+        kind: Kind = "model",
         cost: float = 5.0,
+        implementation: str = "user-callable",
+        scores_are_probabilities: bool = False,
     ) -> None:
-        super().__init__(name=name, kind="model", cost=cost, implementation="unet-hook")
+        super().__init__(name=name, kind=kind, cost=cost, implementation=implementation)
         self._score_fn = score_fn
         self._fit_fn = fit_fn
         self.module = module
+        self.scores_are_probabilities = scores_are_probabilities
 
     def fit(self, train: Batch, seed: int) -> None:
         if self._fit_fn is not None:
             self._fit_fn(train, seed)
 
     def predict_scores(self, batch: Batch) -> np.ndarray:
-        _refuse_train_mode(self.module, self.name)
+        refuse_train_mode(self.module, self.name)
         scores = np.asarray(self._score_fn(batch), dtype=np.float64)
         if scores.shape != batch.labels.shape:
             raise ValueError(
@@ -330,180 +436,9 @@ class UNetHook(Arm):
         return scores
 
 
-class ReferenceSpatialHook(Arm):
-    """Offline stand-in registered as the ``unet`` arm.
+def refuse_train_mode(module: object | None, arm_name: str) -> None:
+    """Call ``eval`` when it exists, then refuse to score a module left in train mode."""
 
-    Filters are drawn once from ``encoder_seed`` and then frozen. A Laplacian
-    of each band is included so the head can use local contrast. The head is
-    a ridge regression refit on each training split.
-    """
-
-    def __init__(
-        self,
-        n_filters: int = 6,
-        encoder_seed: int = 0,
-        l2: float = 1e-2,
-        name: str = "unet",
-    ) -> None:
-        if n_filters < 1:
-            raise ValueError("n_filters must be positive")
-        super().__init__(
-            name=name,
-            kind="model",
-            cost=5.0,
-            implementation="reference-spatial-hook",
-        )
-        self.n_filters = n_filters
-        self.encoder_seed = encoder_seed
-        self.l2 = l2
-        self._kernels: np.ndarray | None = None
-        self._mu: np.ndarray | None = None
-        self._sd: np.ndarray | None = None
-        self._coef: np.ndarray | None = None
-
-    def reset(self) -> None:
-        super().reset()
-        self._mu = None
-        self._sd = None
-        self._coef = None
-
-    def fit(self, train: Batch, seed: int) -> None:
-        del seed
-        channels = int(train.images.shape[-1])
-        if self._kernels is None or self._kernels.shape[-1] != channels:
-            self._kernels = _make_spatial_kernels(channels, self.n_filters, self.encoder_seed)
-        features = _spatial_feature_table(train.images, self._kernels)
-        targets = train.labels.reshape(-1).astype(np.float64)
-        self._mu, self._sd, self._coef = _fit_ridge(features, targets, self.l2)
-
-    def predict_scores(self, batch: Batch) -> np.ndarray:
-        if self._kernels is None or self._coef is None or self._mu is None or self._sd is None:
-            raise RuntimeError(f"{self.name} must be fit() before predict_scores()")
-        features = _spatial_feature_table(batch.images, self._kernels)
-        scores = _apply_ridge(features, self._mu, self._sd, self._coef)
-        return scores.reshape(batch.labels.shape)
-
-    @property
-    def kernels(self) -> np.ndarray | None:
-        return None if self._kernels is None else self._kernels.copy()
-
-
-class FrozenEncoder:
-    """NumPy stand-in for a backbone whose weights do not train.
-
-    ``eval`` clears ``training``. ``train`` sets it. ``FoundationAdapter``
-    refuses to embed pixels when ``training`` stays true.
-    """
-
-    def __init__(self, in_dim: int, out_dim: int, seed: int = 0) -> None:
-        if in_dim < 1 or out_dim < 1:
-            raise ValueError("encoder dimensions must be positive")
-        rng = np.random.default_rng(seed)
-        self.weight = rng.normal(0.0, 1.0 / np.sqrt(in_dim), size=(in_dim, out_dim))
-        self.bias = np.zeros(out_dim, dtype=np.float64)
-        self.training = False
-
-    def eval(self) -> FrozenEncoder:
-        self.training = False
-        return self
-
-    def train(self, mode: bool = True) -> FrozenEncoder:
-        self.training = bool(mode)
-        return self
-
-    def __call__(self, pixels: np.ndarray) -> np.ndarray:
-        values = np.asarray(pixels, dtype=np.float64)
-        return values @ self.weight + self.bias
-
-
-class FoundationAdapter(Arm):
-    """Frozen encoder plus a linear head fit on the train split.
-
-    The default encoder is a random projection created on the first ``fit``
-    and then left untouched, including across ``reset``. Pass ``encoder`` to
-    wrap another callable that maps ``(pixels, channels)`` to embeddings.
-    """
-
-    def __init__(
-        self,
-        encoder: object | None = None,
-        embed_dim: int = 8,
-        encoder_seed: int = 0,
-        l2: float = 1e-2,
-        name: str = "foundation",
-    ) -> None:
-        if embed_dim < 1:
-            raise ValueError("embed_dim must be positive")
-        super().__init__(
-            name=name,
-            kind="model",
-            cost=8.0,
-            implementation="frozen-encoder-linear-head",
-        )
-        self.encoder = encoder
-        self.embed_dim = embed_dim
-        self.encoder_seed = encoder_seed
-        self.l2 = l2
-        self._mu: np.ndarray | None = None
-        self._sd: np.ndarray | None = None
-        self._coef: np.ndarray | None = None
-
-    def reset(self) -> None:
-        super().reset()
-        self._mu = None
-        self._sd = None
-        self._coef = None
-
-    def fit(self, train: Batch, seed: int) -> None:
-        del seed
-        self._ensure_encoder(train)
-        features = self._embed_table(train)
-        targets = train.labels.reshape(-1).astype(np.float64)
-        self._mu, self._sd, self._coef = _fit_ridge(features, targets, self.l2)
-
-    def predict_scores(self, batch: Batch) -> np.ndarray:
-        if self._coef is None or self._mu is None or self._sd is None:
-            raise RuntimeError(f"{self.name} must be fit() before predict_scores()")
-        features = self._embed_table(batch)
-        scores = _apply_ridge(features, self._mu, self._sd, self._coef)
-        return scores.reshape(batch.labels.shape)
-
-    def _ensure_encoder(self, batch: Batch) -> None:
-        if self.encoder is None:
-            channels = int(batch.images.shape[-1])
-            self.encoder = FrozenEncoder(channels, self.embed_dim, self.encoder_seed)
-
-    def _embed_table(self, batch: Batch) -> np.ndarray:
-        _refuse_train_mode(self.encoder, self.name)
-        current = _embed_image(self.encoder, batch.images)
-        if batch.images_t0 is None:
-            flat = current.reshape(-1, current.shape[-1])
-            return flat
-        previous = _embed_image(self.encoder, batch.images_t0)
-        stacked = np.concatenate((current, previous, current - previous), axis=-1)
-        return stacked.reshape(-1, stacked.shape[-1])
-
-
-def make_arm(name: str) -> Arm:
-    """Build one packaged arm by CLI name."""
-
-    builders: dict[str, Callable[[], Arm]] = {
-        "index": SpectralIndexArm,
-        "rf": RandomForestArm,
-        "unet": ReferenceSpatialHook,
-        "foundation": FoundationAdapter,
-        "all-negative": lambda: ConstantArm(0.0, "all-negative"),
-        "all-positive": lambda: ConstantArm(1.0, "all-positive"),
-        "persistence": PersistenceArm,
-    }
-    try:
-        return builders[name]()
-    except KeyError as exc:
-        known = ", ".join(sorted(builders))
-        raise ValueError(f"unknown arm {name!r}; known arms: {known}") from exc
-
-
-def _refuse_train_mode(module: object | None, arm_name: str) -> None:
     if module is None:
         return
     eval_fn = getattr(module, "eval", None)
@@ -511,15 +446,22 @@ def _refuse_train_mode(module: object | None, arm_name: str) -> None:
         eval_fn()
     if bool(getattr(module, "training", False)):
         raise EncoderTrainModeError(
-            f"Refusing to score {arm_name}: the frozen encoder is still in train mode. "
-            "Call eval() so dropout and batch-norm do not move during a frozen run."
+            f"Refusing to score {arm_name}: the module is still in train mode. "
+            "Call eval() so dropout and batch-norm do not move during scoring."
         )
 
 
-def _pixel_xy(batch: Batch) -> tuple[np.ndarray, np.ndarray]:
+def _metric(metric: str) -> str:
+    if metric not in METRICS:
+        known = ", ".join(sorted(METRICS))
+        raise ValueError(f"unknown metric {metric!r}; known metrics: {known}")
+    return metric
+
+
+def _pixel_rows(batch: Batch, max_pixels: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
     features = design_matrix(batch.images, batch.band_names, batch.images_t0)
     targets = batch.labels.reshape(-1).astype(np.float64)
-    return features, targets
+    return subsample_rows(features, targets, max_pixels, seed)
 
 
 def _fit_tree(
@@ -569,7 +511,12 @@ def _predict_tree(node: _Node, features: np.ndarray) -> np.ndarray:
     def visit(current: _Node, index: np.ndarray) -> None:
         if index.size == 0:
             return
-        if current.feature is None or current.threshold is None or current.left is None or current.right is None:
+        if (
+            current.feature is None
+            or current.threshold is None
+            or current.left is None
+            or current.right is None
+        ):
             out[index] = current.value
             return
         go_left = features[index, current.feature] <= current.threshold
@@ -583,78 +530,3 @@ def _predict_tree(node: _Node, features: np.ndarray) -> np.ndarray:
 def _gini(targets: np.ndarray) -> float:
     proportion = float(targets.mean()) if targets.size else 0.0
     return 2.0 * proportion * (1.0 - proportion)
-
-
-def _make_spatial_kernels(channels: int, n_filters: int, seed: int) -> np.ndarray:
-    rng = np.random.default_rng(seed)
-    scale = 1.0 / np.sqrt(9.0 * channels)
-    random_bank = rng.normal(0.0, scale, size=(n_filters, 3, 3, channels))
-    laplacian = np.zeros((channels, 3, 3, channels), dtype=np.float64)
-    for channel in range(channels):
-        laplacian[channel, :, :, channel] = -1.0
-        laplacian[channel, 1, 1, channel] = 8.0
-    return np.concatenate((random_bank, laplacian), axis=0)
-
-
-def _conv_same(images: np.ndarray, kernels: np.ndarray) -> np.ndarray:
-    """Reflect-padded 3x3 convolution. ``kernels`` is ``(K, 3, 3, C)``."""
-
-    n_tiles, height, width, channels = images.shape
-    k_out = int(kernels.shape[0])
-    if kernels.shape != (k_out, 3, 3, channels):
-        raise ValueError("kernels must have shape (K, 3, 3, C)")
-    padded = np.pad(images, ((0, 0), (1, 1), (1, 1), (0, 0)), mode="reflect")
-    acc = np.zeros((n_tiles, height, width, k_out), dtype=np.float64)
-    for row in range(3):
-        for col in range(3):
-            patch = padded[:, row : row + height, col : col + width, :]
-            acc += np.tensordot(patch, kernels[:, row, col, :], axes=([3], [1]))
-    return acc
-
-
-def _spatial_feature_table(images: np.ndarray, kernels: np.ndarray) -> np.ndarray:
-    responses = _conv_same(images, kernels)
-    stacked = np.concatenate((images, responses), axis=-1)
-    return stacked.reshape(-1, stacked.shape[-1])
-
-
-def _embed_image(encoder: object, images: np.ndarray) -> np.ndarray:
-    n_tiles, height, width, channels = images.shape
-    flat = images.reshape(-1, channels)
-    call = encoder if callable(encoder) else None
-    if call is None:
-        raise TypeError("encoder must be callable on an array of pixels")
-    embedded = np.asarray(call(flat), dtype=np.float64)
-    if embedded.ndim != 2 or embedded.shape[0] != flat.shape[0]:
-        raise ValueError("encoder must return (n_pixels, embed_dim)")
-    if not np.isfinite(embedded).all():
-        raise ValueError("encoder embeddings must be finite")
-    return embedded.reshape(n_tiles, height, width, embedded.shape[1])
-
-
-def _fit_ridge(
-    features: np.ndarray,
-    targets: np.ndarray,
-    l2: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    mu = features.mean(axis=0)
-    sd = features.std(axis=0)
-    sd = np.where(sd < 1e-8, 1.0, sd)
-    scaled = (features - mu) / sd
-    design = np.concatenate((scaled, np.ones((scaled.shape[0], 1))), axis=1)
-    penalty = np.eye(design.shape[1]) * l2
-    penalty[-1, -1] = 0.0
-    gram = design.T @ design + penalty
-    coef = np.linalg.lstsq(gram, design.T @ targets, rcond=None)[0]
-    return mu, sd, coef
-
-
-def _apply_ridge(
-    features: np.ndarray,
-    mu: np.ndarray,
-    sd: np.ndarray,
-    coef: np.ndarray,
-) -> np.ndarray:
-    scaled = (features - mu) / sd
-    design = np.concatenate((scaled, np.ones((scaled.shape[0], 1))), axis=1)
-    return design @ coef
